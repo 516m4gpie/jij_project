@@ -1,0 +1,21 @@
+# Python environment / caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Generated optimization instances
+artifacts/
+
+# Solver outputs
+runs/
+
+# Rust build output
+target/
+**/target/
+
+# Editor / OS junk
+.vscode/
+.DS_Store
+Thumbs.db

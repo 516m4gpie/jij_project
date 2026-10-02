@@ -1,0 +1,150 @@
+{
+  "instances": [
+    {
+      "name": "small_01",
+      "scale": "small",
+      "source_dataset": "small_01",
+      "json": "instance_data/small_01.json",
+      "sha256": "cb002ba9606e2abfa145f7a1b097ba1e22942737beeb69c27ea3450e286fa39e",
+      "artifact": "artifacts/small_01.ommx",
+      "artifact_sha256": "77726ef94c701b96c3acb6584bf68385614bee0d8732b611a7f0ab0b3c5456c8",
+      "jobs": 6,
+      "binary_variables": 24,
+      "constraints": 60,
+      "constraint_families": {
+        "contractor_site_entry": 4,
+        "crew_capacity": 12,
+        "cumulative_parts_stock": 16,
+        "delayed_acceptance_review": 6,
+        "line_capacity": 12,
+        "one_start_per_order": 6,
+        "regional_outage": 4
+      },
+      "artifact_bytes": 16384
+    },
+    {
+      "name": "small_02",
+      "scale": "small",
+      "source_dataset": "small_02",
+      "json": "instance_data/small_02.json",
+      "sha256": "d79dfc631d3a653f46a6d41bcbf32ef7417344dced9e4d5ad6867b96bef22666",
+      "artifact": "artifacts/small_02.ommx",
+      "artifact_sha256": "e64643fc9e175d23cf9f2fca5e0bdeee948ba3028c3c9e246322feb6cc7aeb39",
+      "jobs": 15,
+      "binary_variables": 75,
+      "constraints": 110,
+      "constraint_families": {
+        "completion_deadline": 7,
+        "contractor_site_entry": 5,
+        "crew_capacity": 25,
+        "cumulative_parts_stock": 20,
+        "delayed_acceptance_review": 7,
+        "line_capacity": 25,
+        "one_start_per_order": 15,
+        "regional_outage": 5,
+        "release_date": 1
+      },
+      "artifact_bytes": 32256
+    },
+    {
+      "name": "medium_01",
+      "scale": "medium",
+      "source_dataset": "medium_01",
+      "json": "instance_data/medium_01.json",
+      "sha256": "4f2bfdf9805451a75fb4d8b16bb3f839f93f1cbadd2d01001449613835c58a71",
+      "artifact": "artifacts/medium_01.ommx",
+      "artifact_sha256": "1f609d6c5a90e08570d646a09418ea5b56a96d0ed3f80fa38a346d5422581bed",
+      "jobs": 320,
+      "binary_variables": 3840,
+      "constraints": 2206,
+      "constraint_families": {
+        "completion_deadline": 203,
+        "contractor_site_entry": 240,
+        "crew_capacity": 480,
+        "cumulative_parts_stock": 48,
+        "delayed_acceptance_review": 56,
+        "line_capacity": 480,
+        "one_start_per_order": 320,
+        "regional_outage": 48,
+        "release_date": 211,
+        "start_blackout": 120
+      },
+      "artifact_bytes": 1302528
+    },
+    {
+      "name": "medium_02",
+      "scale": "medium",
+      "source_dataset": "medium_02",
+      "json": "instance_data/medium_02.json",
+      "sha256": "1cc18be9c971e8873de5dc9b1957571a437b3f56c20b8fae1e7636399259b05c",
+      "artifact": "artifacts/medium_02.ommx",
+      "artifact_sha256": "4b186ef42eeef9553098bddaf74d296a018a33262033df11088b32be87510351",
+      "jobs": 700,
+      "binary_variables": 9800,
+      "constraints": 5039,
+      "constraint_families": {
+        "completion_deadline": 646,
+        "contractor_site_entry": 756,
+        "crew_capacity": 980,
+        "cumulative_parts_stock": 56,
+        "delayed_acceptance_review": 96,
+        "line_capacity": 980,
+        "one_start_per_order": 700,
+        "regional_outage": 84,
+        "release_date": 408,
+        "start_blackout": 333
+      },
+      "artifact_bytes": 3417088
+    },
+    {
+      "name": "large_01",
+      "scale": "large",
+      "source_dataset": "large_01",
+      "json": "instance_data/large_01.json",
+      "sha256": "0befd2f8298b6f10c7af2a9837763e7be07ddb1991af9dfc3918c9518f32121e",
+      "artifact": "artifacts/large_01.ommx",
+      "artifact_sha256": "3b7e2d14976930ae18c05e0e7983a8ec767feb49953a8e32544a491a7966d99b",
+      "jobs": 12600,
+      "binary_variables": 302400,
+      "constraints": 222151,
+      "constraint_families": {
+        "completion_deadline": 19321,
+        "contractor_site_entry": 124608,
+        "crew_capacity": 16800,
+        "cumulative_parts_stock": 96,
+        "delayed_acceptance_review": 1534,
+        "line_capacity": 16800,
+        "one_start_per_order": 12600,
+        "regional_outage": 1416,
+        "release_date": 17397,
+        "start_blackout": 11579
+      },
+      "artifact_bytes": 140947968
+    },
+    {
+      "name": "large_02",
+      "scale": "large",
+      "source_dataset": "large_02",
+      "json": "instance_data/large_02.json",
+      "sha256": "df4bfc829f2e8506016ecc130616f561010e63179859ca0464e19cc7252296b8",
+      "artifact": "artifacts/large_02.ommx",
+      "artifact_sha256": "2bdef620e62be8c3b158133bff03db265591ca191dbdf50284a78077fe388a35",
+      "jobs": 12600,
+      "binary_variables": 302400,
+      "constraints": 221672,
+      "constraint_families": {
+        "completion_deadline": 20023,
+        "contractor_site_entry": 124608,
+        "crew_capacity": 16800,
+        "cumulative_parts_stock": 96,
+        "delayed_acceptance_review": 1534,
+        "line_capacity": 16800,
+        "one_start_per_order": 12600,
+        "regional_outage": 1416,
+        "release_date": 16145,
+        "start_blackout": 11650
+      },
+      "artifact_bytes": 140921344
+    }
+  ]
+}
