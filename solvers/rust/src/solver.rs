@@ -3,6 +3,8 @@
 use anyhow::Result;
 use ommx::{Instance, v1::State};
 use std::collections::HashMap;
+use std::time::Instant;
+
 
 /// Return your best assignment within time_limit seconds; seed controls randomness.
 ///
@@ -18,16 +20,21 @@ use std::collections::HashMap;
 /// Use id.into_inner() and coefficient.into_inner() to obtain u64 and f64 values.
 pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
     // The provided LP module is ready to use in your algorithm below.
-    #[allow(unused_imports)] // The all-zero dummy does not call the LP solver yet.
-    use crate::lp::{Bounds, LpRelaxation, LpStatus};
+    // #[allow(unused_imports)] // The all-zero dummy does not call the LP solver yet.
+    // use crate::lp::{Bounds, LpRelaxation, LpStatus};
 
     // Initialize a complete assignment. IDs are identifiers, NOT array positions.
-    let mut values = HashMap::new();
-    for id in instance.decision_variables().keys() {
-        values.insert(id.into_inner(), 0.0);
-    }
+    // let mut values = HashMap::new();
+    // for id in instance.decision_variables().keys() {
+    //    values.insert(id.into_inner(), 0.0);
+    //}
 
     // ===== YOUR ALGORITHM STARTS HERE =====
+    let start = Instant::now();
+    ensure!(
+        time_limit.is_finite() && time_limit >= 0.0,
+        "time limit must be nonneg"
+    );
     // LP call examples (uncomment/adapt inside your algorithm):
     // Bounds maps original OMMX variable IDs to (lower, upper).
     // Equal bounds fix a variable: (0.0, 0.0) fixes 0; (1.0, 1.0) fixes 1.
@@ -63,7 +70,17 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
     // Full evaluation is available via instance.evaluate(&state, ATol::default())
     // (import ommx::{Evaluate, ATol}); account for its full-model cost in a search loop.
     // TODO: replace the all-zero dummy with your algorithm; respect time_limit and seed.
-    let _ = (time_limit, seed); // Remove this line when your algorithm uses these inputs.
+    let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
+    let report = crate::bnb::solve_with_report(instance, remaining, seed)?;
+    eprintln!("Search: {}", report.to_json());
+    // report diagnostics for terminated problems 
+    report.incumbent.context(format!(
+        "No feasible solution found (termination: {})",
+        report.termination.as_str()
+    ))?;
+
+    let values = state.entries;
+    // let _ = (time_limit, seed); // Remove this line when your algorithm uses these inputs.
     // ===== YOUR ALGORITHM ENDS HERE =====
 
     Ok(State::from(values)) // The runner evaluates feasibility; do not set it yourself.
