@@ -1,4 +1,4 @@
-// defines several supporting enums and structs for configs, stats, reporting, termination status, node structure. 
+// defines several supporting enums and structs for configs, stats, reporting, termination status, node structure.
 // then it's just a regular dfs bnb (search function)
 use crate::lp::{Bounds, LpRelaxation, LpResult, LpStatus};
 use anyhow::{Result, ensure};
@@ -11,8 +11,7 @@ pub const FEASIBILITY_TOL: f64 = 1e-6;
 pub const OBJECTIVE_ABS_TOL: f64 = 1e-6;
 pub const OBJECTIVE_REL_TOL: f64 = 1e-9;
 
-
-//TERMINATION 
+//TERMINATION
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Termination {
     Optimal,
@@ -37,7 +36,7 @@ impl Termination {
     }
 }
 
-//OPTIONS 
+//OPTIONS
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
     pub time_limit: f64,
@@ -104,7 +103,7 @@ impl SearchReport {
         })
     }
 }
-//TREE NODE STRUCTURE 
+//TREE NODE STRUCTURE
 #[derive(Debug, Clone)]
 struct Node {
     // every ancestor fixing, never just the most recent branch.
@@ -113,7 +112,6 @@ struct Node {
     lower: f64,
     depth: usize,
 }
-
 
 pub fn solve_with_report(instance: &Instance, time_limit: f64, seed: u64) -> Result<SearchReport> {
     solve_with_options(
@@ -177,8 +175,7 @@ fn validate_input(instance: &Instance, options: Options) -> Result<()> {
     Ok(())
 }
 
-
-//MAIN BNB LOOP 
+//MAIN BNB LOOP
 // the closure is also a test seam for interrupted LP results.
 fn search<F>(
     instance: &Instance,
@@ -281,12 +278,12 @@ where
             break;
         };
         node.lower = node.lower.max(sign * objective);
-        // pruning bc bounds 
+        // pruning bc bounds
         if node.lower >= upper {
             report.stats.pruned_bound += 1;
             continue;
         }
-        //branching 
+        //branching
         let branch = match branch_variable(instance, &node.bounds, &result.values) {
             Ok(branch) => branch,
             Err(error) => {
@@ -296,7 +293,7 @@ where
                 break;
             }
         };
-        ///making children, fixing bounds to fix vars, etc
+        //making children, fixing bounds to fix vars, etc
         if let Some((id, value)) = branch {
             let mut zero = node.clone();
             zero.depth += 1;
@@ -304,7 +301,7 @@ where
             let mut one = node;
             one.depth += 1;
             one.bounds.insert(id, (1.0, 1.0));
-            // push the nearest to int child second (bc we pop the last one, so we start the new branch from ones closer to int). 
+            // push the nearest to int child second (bc we pop the last one, so we start the new branch from ones closer to int).
             if value < 0.5 {
                 open.push(one);
                 open.push(zero);
