@@ -1,10 +1,11 @@
 //! EDIT THIS FILE: implement your optimization algorithm in solve().
 //! Loading, printing, validation and saving are provided outside this file.
-use anyhow::{ensure, Context, Result};
+use crate::classify::{self, ConstraintTag, Evidence};
+use anyhow::{Context, Result, ensure};
 use ommx::{Instance, v1::State};
-use std::collections::HashMap;
 use std::time::Instant;
-
+// for using json! macro to create constraint classification reports
+use serde_json::json;
 
 /// Return your best assignment within time_limit seconds; seed controls randomness.
 ///
@@ -70,10 +71,37 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
     // Full evaluation is available via instance.evaluate(&state, ATol::default())
     // (import ommx::{Evaluate, ATol}); account for its full-model cost in a search loop.
     // TODO: replace the all-zero dummy with your algorithm; respect time_limit and seed.
+    let structure = classify::classify(instance)?;
+    eprintln!(
+        "Classification: {}",
+        json!({
+            "rows": structure.rows.len(),
+            "fixed_zero": structure.count(ConstraintTag::FixedZero),
+            "exactly_one": structure.count(ConstraintTag::ExactlyOne),
+            "at_most_one": structure.count(ConstraintTag::AtMostOne),
+            "weighted_capacity": structure.count(ConstraintTag::WeightedCapacity),
+            "generic": structure.count(ConstraintTag::Generic),
+            "exactly_one_variables": structure.exactly_one_variable_count(),
+            "exactly_one_groups_disjoint": structure.exactly_one_groups_disjoint,
+            "families": structure.family_counts(),
+            "job_start_variables": structure.job_starts.len(),
+            "named_structure": structure.rows.iter().filter(|r| r.classification.evidence == Evidence::NamedStructure).count(),
+            "structural_fallback": structure.rows.iter().filter(|r| r.classification.evidence == Evidence::StructuralFallback).count(),
+            "unknown": structure.rows.iter().filter(|r| r.classification.evidence == Evidence::Unknown).count(),
+            "metadata_rejections": structure.rows.iter().filter(|r| r.classification.metadata_rejection.is_some()).count(),
+            "rejection_examples": structure.rows.iter().filter_map(|r| {
+                r.classification.metadata_rejection.map(|reason| json!({
+                    "constraint_id": r.constraint_id, "name": r.name, "reason": reason,
+                }))
+            }).take(3).collect::<Vec<_>>(),
+            "elapsed_seconds": start.elapsed().as_secs_f64(),
+        })
+    );
+
     let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
     let report = crate::bnb::solve_with_report(instance, remaining, seed)?;
     eprintln!("Search: {}", report.to_json());
-    // report diagnostics for terminated problems 
+    // report diagnostics for terminated problems
     let state = report.incumbent.context(format!(
         "No feasible solution found (termination: {})",
         report.termination.as_str()
