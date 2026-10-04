@@ -1,6 +1,6 @@
 //! EDIT THIS FILE: implement your optimization algorithm in solve().
 //! Loading, printing, validation and saving are provided outside this file.
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use ommx::{Instance, v1::State};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -74,7 +74,7 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
     let report = crate::bnb::solve_with_report(instance, remaining, seed)?;
     eprintln!("Search: {}", report.to_json());
     // report diagnostics for terminated problems 
-    report.incumbent.context(format!(
+    let state = report.incumbent.context(format!(
         "No feasible solution found (termination: {})",
         report.termination.as_str()
     ))?;

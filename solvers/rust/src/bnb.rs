@@ -12,7 +12,7 @@ pub const OBJECTIVE_ABS_TOL: f64 = 1e-6;
 pub const OBJECTIVE_REL_TOL: f64 = 1e-9;
 
 
-///TERMINATION 
+//TERMINATION 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Termination {
     Optimal,
@@ -37,16 +37,16 @@ impl Termination {
     }
 }
 
-///OPTIONS 
+//OPTIONS 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
     pub time_limit: f64,
-    ///for diagnostics/tests. None means no node cap.
+    //for diagnostics/tests. None means no node cap.
     pub node_limit: Option<u64>,
     pub seed: u64,
 }
 
-///STATS
+//STATS
 #[derive(Debug, Default)]
 pub struct Statistics {
     pub nodes: u64,
@@ -64,12 +64,12 @@ pub struct Statistics {
     pub elapsed_seconds: f64,
 }
 
-///FINAL OUTPUT
+//FINAL OUTPUT
 #[derive(Debug)]
 pub struct SearchReport {
     pub incumbent: Option<State>,
     pub objective: Option<f64>,
-    /// lower bound for minimization; upper bound for maximization. None = unavailable.
+    // lower bound for minimization; upper bound for maximization. None = unavailable.
     pub best_bound: Option<f64>,
     pub relative_gap: Option<f64>,
     pub termination: Termination,
@@ -104,12 +104,12 @@ impl SearchReport {
         })
     }
 }
-///TREE NODE STRUCTURE 
+//TREE NODE STRUCTURE 
 #[derive(Debug, Clone)]
 struct Node {
-    /// every ancestor fixing, never just the most recent branch.
+    // every ancestor fixing, never just the most recent branch.
     bounds: Bounds,
-    /// minimize sign*objective, so the search logic is identical for both senses. everything is a min problem
+    // minimize sign*objective, so the search logic is identical for both senses. everything is a min problem
     lower: f64,
     depth: usize,
 }
@@ -140,7 +140,7 @@ pub fn solve_with_options(instance: &Instance, options: Options) -> Result<Searc
     })
 }
 
-///REJECT UNSUPPORTED PROBLEMS
+//REJECT UNSUPPORTED PROBLEMS
 fn validate_input(instance: &Instance, options: Options) -> Result<()> {
     ensure!(
         options.time_limit.is_finite() && options.time_limit >= 0.0,
@@ -178,8 +178,8 @@ fn validate_input(instance: &Instance, options: Options) -> Result<()> {
 }
 
 
-///MAIN BNB LOOP 
-/// the closure is also a test seam for interrupted LP results.
+//MAIN BNB LOOP 
+// the closure is also a test seam for interrupted LP results.
 fn search<F>(
     instance: &Instance,
     options: Options,
@@ -286,7 +286,7 @@ where
             report.stats.pruned_bound += 1;
             continue;
         }
-        ///branching 
+        //branching 
         let branch = match branch_variable(instance, &node.bounds, &result.values) {
             Ok(branch) => branch,
             Err(error) => {
@@ -316,7 +316,7 @@ where
             report.stats.peak_open_nodes = report.stats.peak_open_nodes.max(open.len());
             continue;
         }
-        ///generate ommx state
+        //generate ommx state
         let state = State::from(
             result
                 .values
@@ -386,7 +386,7 @@ where
     Ok(report)
 }
 
-/// ensure LP values return assignments and choose most-fractional values of variables, breaking ties by id.
+// ensure LP values return assignments and choose most-fractional values of variables, breaking ties by id.
 fn branch_variable(
     instance: &Instance,
     bounds: &Bounds,
@@ -413,7 +413,7 @@ fn branch_variable(
             continue;
         }
         ensure!(lo != hi, "fractional value on a fixed variable {id}");
-        ///picking the most fractional
+        //picking the most fractional
         let score = (x - 0.5).abs();
         if best.is_none_or(|(old_id, _, old_score)| {
             score < old_score || (score == old_score && id < old_id)
