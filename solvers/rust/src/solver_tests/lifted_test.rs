@@ -30,15 +30,14 @@ fn variables(starts: &[(u64, i64, i64)]) -> BTreeMap<VariableID, DecisionVariabl
         .collect()
 }
 
-fn model(
-    variables: BTreeMap<VariableID, DecisionVariable>,
-    rows: Vec<Constraint>,
-) -> Instance {
+fn model(variables: BTreeMap<VariableID, DecisionVariable>, rows: Vec<Constraint>) -> Instance {
     Instance::new(
         Sense::Minimize,
         Function::Zero,
         variables,
-        rows.into_iter().map(|constraint| (constraint.id, constraint)).collect(),
+        rows.into_iter()
+            .map(|constraint| (constraint.id, constraint))
+            .collect(),
     )
     .unwrap()
 }
@@ -68,11 +67,23 @@ fn validated_assignment_lifts_one_job_with_original_ids_and_sorted_times() -> Re
     assert_eq!(job.job, 2);
     assert_eq!(structure.rows[job.assignment_row].constraint_id, 90);
     assert_eq!(job.variable_ids, vec![17, 105, 9001]);
-    assert_eq!(job.candidates, vec![
-        StartCandidate { time: 1, variable_id: 105 },
-        StartCandidate { time: 4, variable_id: 9001 },
-        StartCandidate { time: 7, variable_id: 17 },
-    ]);
+    assert_eq!(
+        job.candidates,
+        vec![
+            StartCandidate {
+                time: 1,
+                variable_id: 105
+            },
+            StartCandidate {
+                time: 4,
+                variable_id: 9001
+            },
+            StartCandidate {
+                time: 7,
+                variable_id: 17
+            },
+        ]
+    );
     assert_eq!(job.candidate(4).unwrap().variable_id, 9001);
     assert!(job.forced_candidate().is_none());
     assert_eq!(view.unlifted_variables(), &[80000]);
@@ -86,8 +97,16 @@ fn structural_fallback_lifts_without_trusting_a_rejected_name() -> Result<()> {
     constraint.subscripts = vec![123]; // Wrong supplied job: classifier rejects it.
     let instance = model(starts(), vec![constraint]);
     let structure = classify(&instance)?;
-    assert_eq!(structure.rows[0].classification.evidence, Evidence::StructuralFallback);
-    assert!(structure.rows[0].classification.metadata_rejection.is_some());
+    assert_eq!(
+        structure.rows[0].classification.evidence,
+        Evidence::StructuralFallback
+    );
+    assert!(
+        structure.rows[0]
+            .classification
+            .metadata_rejection
+            .is_some()
+    );
     let view = LiftedModel::build(&instance, &structure, None);
     assert!(view.job(2).is_some());
     assert!(view.job(123).is_none());
@@ -97,7 +116,9 @@ fn structural_fallback_lifts_without_trusting_a_rejected_name() -> Result<()> {
 #[test]
 fn original_and_current_bounds_exclude_zero_choices_without_losing_ownership() -> Result<()> {
     let mut vars = starts();
-    let fixed = vars.remove(&17.into()).unwrap()
+    let fixed = vars
+        .remove(&17.into())
+        .unwrap()
         .with_bound(Bound::new(0.0, 0.0)?, ATol::default())?;
     vars.insert(17.into(), fixed);
     let instance = model(vars, vec![assignment()]);
@@ -105,12 +126,21 @@ fn original_and_current_bounds_exclude_zero_choices_without_losing_ownership() -
     let current = Bounds::from([(17, (0.0, 1.0)), (105, (0.0, 0.0))]);
     let view = LiftedModel::build(&instance, &structure, Some(&current));
     let job = view.job(2).unwrap();
-    assert_eq!(job.forced_candidate(), Some(&StartCandidate { time: 4, variable_id: 9001 }));
+    assert_eq!(
+        job.forced_candidate(),
+        Some(&StartCandidate {
+            time: 4,
+            variable_id: 9001
+        })
+    );
     assert_eq!(job.variable_ids, vec![17, 105, 9001]);
     assert!(view.unlifted_variables().is_empty());
     assert!(view.affected_rows(2, 7).is_none());
     // Wider current bounds cannot revive an original fixed-zero variable.
-    assert_eq!(instance.decision_variables()[&17.into()].bound().upper(), 0.0);
+    assert_eq!(
+        instance.decision_variables()[&17.into()].bound().upper(),
+        0.0
+    );
     assert_eq!(structure.rows[0].terms.len(), 3);
     Ok(())
 }
@@ -120,7 +150,9 @@ fn forced_one_keeps_only_that_candidate_for_original_or_supplied_bounds() -> Res
     for supplied in [false, true] {
         let mut vars = starts();
         if !supplied {
-            let fixed = vars.remove(&105.into()).unwrap()
+            let fixed = vars
+                .remove(&105.into())
+                .unwrap()
                 .with_bound(Bound::new(1.0, 1.0)?, ATol::default())?;
             vars.insert(105.into(), fixed);
         }
@@ -142,7 +174,10 @@ fn exact_binary_intersection_does_not_snap_near_bounds() -> Result<()> {
     let structure = classify(&instance)?;
     let current = Bounds::from([(17, (0.0, 1.0 - 1e-12)), (105, (1e-12, 1.0))]);
     let view = LiftedModel::build(&instance, &structure, Some(&current));
-    assert_eq!(view.job(2).unwrap().forced_candidate().unwrap().variable_id, 105);
+    assert_eq!(
+        view.job(2).unwrap().forced_candidate().unwrap().variable_id,
+        105
+    );
     Ok(())
 }
 
@@ -151,15 +186,33 @@ fn inconsistent_domains_skip_the_whole_group_with_a_reason() -> Result<()> {
     let instance = model(starts(), vec![assignment()]);
     let structure = classify(&instance)?;
     for (bounds, reason) in [
-        (Bounds::from([(17, (f64::NAN, 1.0))]), SkipReason::InvalidBounds),
+        (
+            Bounds::from([(17, (f64::NAN, 1.0))]),
+            SkipReason::InvalidBounds,
+        ),
         (Bounds::from([(17, (1.0, 0.0))]), SkipReason::InvalidBounds),
-        (Bounds::from([(17, (1e-12, 1.0 - 1e-12))]), SkipReason::EmptyBinaryDomain),
-        (Bounds::from([(17, (1.0, 1.0)), (105, (1.0, 1.0))]), SkipReason::MultipleForcedCandidates),
-        (Bounds::from([(17, (0.0, 0.0)), (105, (0.0, 0.0)), (9001, (0.0, 0.0))]), SkipReason::NoAvailableCandidate),
+        (
+            Bounds::from([(17, (1e-12, 1.0 - 1e-12))]),
+            SkipReason::EmptyBinaryDomain,
+        ),
+        (
+            Bounds::from([(17, (1.0, 1.0)), (105, (1.0, 1.0))]),
+            SkipReason::MultipleForcedCandidates,
+        ),
+        (
+            Bounds::from([(17, (0.0, 0.0)), (105, (0.0, 0.0)), (9001, (0.0, 0.0))]),
+            SkipReason::NoAvailableCandidate,
+        ),
     ] {
         let view = LiftedModel::build(&instance, &structure, Some(&bounds));
         assert!(view.jobs().is_empty());
-        assert_eq!(view.skipped_groups(), &[SkippedGroup { assignment_row: 0, reason }]);
+        assert_eq!(
+            view.skipped_groups(),
+            &[SkippedGroup {
+                assignment_row: 0,
+                reason
+            }]
+        );
         assert_eq!(view.unlifted_variables(), &[17, 105, 9001]);
     }
     Ok(())
@@ -186,7 +239,10 @@ fn incomplete_mixed_anonymous_and_duplicate_metadata_groups_stay_unlifted() -> R
         let structure = classify(&instance)?;
         let view = LiftedModel::build(&instance, &structure, None);
         assert!(view.jobs().is_empty());
-        assert_eq!(view.skipped_groups()[0].reason, SkipReason::NoValidatedJobAssignment);
+        assert_eq!(
+            view.skipped_groups()[0].reason,
+            SkipReason::NoValidatedJobAssignment
+        );
         assert_eq!(view.unlifted_variables().len(), 3);
     }
     Ok(())
@@ -198,9 +254,15 @@ fn defensive_checks_reject_inconsistent_job_mapping_and_nonbinary_domains() -> R
     for corruption in 0..3 {
         let mut structure = classify(&instance)?;
         match corruption {
-            0 => { structure.job_starts.remove(&9001); }
-            1 => { structure.job_starts.get_mut(&9001).unwrap().time = 1; }
-            _ => { structure.rows[0].classification.kind = ConstraintKind::Assignment { job: Some(8) }; }
+            0 => {
+                structure.job_starts.remove(&9001);
+            }
+            1 => {
+                structure.job_starts.get_mut(&9001).unwrap().time = 1;
+            }
+            _ => {
+                structure.rows[0].classification.kind = ConstraintKind::Assignment { job: Some(8) };
+            }
         }
         let view = LiftedModel::build(&instance, &structure, None);
         assert!(view.jobs().is_empty());
@@ -212,7 +274,10 @@ fn defensive_checks_reject_inconsistent_job_mapping_and_nonbinary_domains() -> R
     vars.insert(17.into(), DecisionVariable::continuous(17.into()));
     let changed = model(vars, vec![assignment()]);
     let view = LiftedModel::build(&changed, &structure, None);
-    assert_eq!(view.skipped_groups()[0].reason, SkipReason::NonBinaryVariable);
+    assert_eq!(
+        view.skipped_groups()[0].reason,
+        SkipReason::NonBinaryVariable
+    );
     Ok(())
 }
 
@@ -220,44 +285,60 @@ fn defensive_checks_reject_inconsistent_job_mapping_and_nonbinary_domains() -> R
 fn overlaps_are_rejected_before_filtering_and_do_not_disable_unrelated_jobs() -> Result<()> {
     let mut vars = starts();
     vars.extend(variables(&[(999, 8, 1), (2001, 8, 5)]));
-    let instance = model(vars, vec![
-        assignment(),
-        row(95, true, &[(17, 1.0), (105, 1.0)], 1.0), // Partial, anonymous owner.
-        row(100, true, &[(999, 1.0), (2001, 1.0)], 1.0),
-    ]);
+    let instance = model(
+        vars,
+        vec![
+            assignment(),
+            row(95, true, &[(17, 1.0), (105, 1.0)], 1.0), // Partial, anonymous owner.
+            row(100, true, &[(999, 1.0), (2001, 1.0)], 1.0),
+        ],
+    );
     let structure = classify(&instance)?;
     assert!(!structure.exactly_one_groups_disjoint);
     let bounds = Bounds::from([(17, (0.0, 0.0)), (105, (0.0, 0.0))]);
     let view = LiftedModel::build(&instance, &structure, Some(&bounds));
     assert!(view.job(2).is_none());
     assert!(view.job(8).is_some());
-    assert_eq!(view.skipped_groups()[0].reason, SkipReason::OverlappingOwnership);
+    assert_eq!(
+        view.skipped_groups()[0].reason,
+        SkipReason::OverlappingOwnership
+    );
     assert_eq!(view.unlifted_variables(), &[17, 105, 9001]);
     Ok(())
 }
 
 #[test]
 fn duplicate_owning_rows_reject_both_instead_of_silently_selecting_one() -> Result<()> {
-    let instance = model(starts(), vec![
-        assignment(),
-        row(190, true, &[(17, 1.0), (105, 1.0), (9001, 1.0)], 1.0),
-    ]);
+    let instance = model(
+        starts(),
+        vec![
+            assignment(),
+            row(190, true, &[(17, 1.0), (105, 1.0), (9001, 1.0)], 1.0),
+        ],
+    );
     let structure = classify(&instance)?;
     let view = LiftedModel::build(&instance, &structure, None);
     assert!(view.jobs().is_empty());
     assert_eq!(view.skipped_groups().len(), 2);
-    assert!(view.skipped_groups().iter().all(|g| g.reason == SkipReason::OverlappingOwnership));
+    assert!(
+        view.skipped_groups()
+            .iter()
+            .all(|g| g.reason == SkipReason::OverlappingOwnership)
+    );
     Ok(())
 }
 
 #[test]
 fn effects_borrow_classifier_incidence_and_moves_visit_the_sparse_union() -> Result<()> {
-    let instance = model(starts(), vec![
-        assignment(),
-        row(200, false, &[(17, 3.0)], 7.0),
-        row(500, false, &[(105, -2.0), (9001, 1.0)], 0.0), // Generic, mixed signs.
-        row(700, false, &[(17, 1.0), (105, 2.0)], 2.0),
-    ]);
+    let instance = model(
+        starts(),
+        vec![
+            assignment(),
+            row(200, false, &[(17, 3.0)], 7.0),
+            row(500, false, &[(105, -2.0), (9001, 1.0)], 0.0), // Generic, mixed signs.
+            row(700, false, &[(17, 1.0), (105, 2.0)], 2.0),
+        ],
+    );
     let structure = classify(&instance)?;
     let view = LiftedModel::build(&instance, &structure, None);
     assert!(std::ptr::eq(view.structure(), &structure));
@@ -277,7 +358,10 @@ fn effects_borrow_classifier_incidence_and_moves_visit_the_sparse_union() -> Res
 
 #[test]
 fn row_fixings_are_not_implicitly_propagated_and_model_remains_authoritative() -> Result<()> {
-    let instance = model(starts(), vec![assignment(), row(190, true, &[(17, 1.0)], 0.0)]);
+    let instance = model(
+        starts(),
+        vec![assignment(), row(190, true, &[(17, 1.0)], 0.0)],
+    );
     let structure = classify(&instance)?;
     let view = LiftedModel::build(&instance, &structure, None);
     assert_eq!(view.job(2).unwrap().candidates.len(), 3);
@@ -301,28 +385,38 @@ fn tiny_one_hot_domains_match_exhaustive_binary_feasibility() -> Result<()> {
     // All 27 domain combinations, checked against the original OMMX equality.
     for code in 0..27 {
         let mut digits = code;
-        let bounds: Bounds = ids.iter().map(|&id| {
-            let bound = domains[digits % 3];
-            digits /= 3;
-            (id, bound)
-        }).collect();
+        let bounds: Bounds = ids
+            .iter()
+            .map(|&id| {
+                let bound = domains[digits % 3];
+                digits /= 3;
+                (id, bound)
+            })
+            .collect();
         let mut feasible_ids = Vec::new();
         for mask in 0..8 {
-            let values: HashMap<_, _> = ids.iter().enumerate()
-                .map(|(i, &id)| (id, ((mask >> i) & 1) as f64)).collect();
+            let values: HashMap<_, _> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, ((mask >> i) & 1) as f64))
+                .collect();
             let within_bounds = ids.iter().all(|id| {
                 let (lo, hi) = bounds[id];
                 lo <= values[id] && values[id] <= hi
             });
-            let evaluated = instance.evaluate(&ommx::v1::State::from(values.clone()), ATol::default())?;
+            let evaluated =
+                instance.evaluate(&ommx::v1::State::from(values.clone()), ATol::default())?;
             if within_bounds && evaluated.feasible() {
                 feasible_ids.push(*ids.iter().find(|&&id| values[&id] == 1.0).unwrap());
             }
         }
         feasible_ids.sort_unstable();
         let view = LiftedModel::build(&instance, &structure, Some(&bounds));
-        let mut represented: Vec<_> = view.job(2).into_iter()
-            .flat_map(|job| job.candidates.iter().map(|candidate| candidate.variable_id)).collect();
+        let mut represented: Vec<_> = view
+            .job(2)
+            .into_iter()
+            .flat_map(|job| job.candidates.iter().map(|candidate| candidate.variable_id))
+            .collect();
         represented.sort_unstable();
         assert_eq!(represented, feasible_ids, "domain combination {code}");
     }
@@ -375,21 +469,52 @@ mod semantic_view_tests {
         let rows = vec![
             row(10, true, &[(17, -2.0), (105, -2.0)], -2.0, None, &[]),
             row(20, true, &[(2001, 1.0), (3001, 1.0)], 1.0, None, &[]),
-            row(30, false, &[(17, 3.0), (999, 3.0)], 3.0, Some("line_capacity"), &[4, 0]),
+            row(
+                30,
+                false,
+                &[(17, 3.0), (999, 3.0)],
+                3.0,
+                Some("line_capacity"),
+                &[4, 0],
+            ),
             row(40, false, &[(17, 1.0), (2001, 1.0)], 1.0, None, &[]),
-            row(50, false, &[(17, 2.0)], 0.0, Some("regional_outage"), &[3, 0]),
-            row(60, false, &[(17, 2.0)], 0.0, Some("cumulative_parts_stock"), &[7, 0]),
+            row(
+                50,
+                false,
+                &[(17, 2.0)],
+                0.0,
+                Some("regional_outage"),
+                &[3, 0],
+            ),
+            row(
+                60,
+                false,
+                &[(17, 2.0)],
+                0.0,
+                Some("cumulative_parts_stock"),
+                &[7, 0],
+            ),
             // Different per-job weights across checkpoints are allowed. These
             // are separate rows, not an implicitly certified cumulative profile.
-            row(70, false, &[(17, 9.0), (105, 9.0)], 12.0, Some("cumulative_parts_stock"), &[7, 1]),
+            row(
+                70,
+                false,
+                &[(17, 9.0), (105, 9.0)],
+                12.0,
+                Some("cumulative_parts_stock"),
+                &[7, 1],
+            ),
             row(80, false, &[(105, -2.0), (3001, 1.0)], 0.0, None, &[]),
         ];
         Instance::new(
             Sense::Minimize,
             Function::Zero,
             variables,
-            rows.into_iter().map(|constraint| (constraint.id, constraint)).collect(),
-        ).unwrap()
+            rows.into_iter()
+                .map(|constraint| (constraint.id, constraint))
+                .collect(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -399,19 +524,35 @@ mod semantic_view_tests {
         let view = LiftedModel::build(&instance, &structure, None);
         let forbidden = view.forbidden_start(17).unwrap();
         assert_eq!(forbidden.source_rows, vec![4, 5]);
-        assert_eq!(view.resource_slots_for_variable(17)
-            .map(|slot| slot.row_index).collect::<Vec<_>>(), vec![2, 4]);
-        assert_eq!(view.cumulative_checkpoints_for_variable(17)
-            .map(|checkpoint| checkpoint.row_index).collect::<Vec<_>>(), vec![5, 6]);
-        for &row_index in view.resource_slots().keys()
+        assert_eq!(
+            view.resource_slots_for_variable(17)
+                .map(|slot| slot.row_index)
+                .collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        assert_eq!(
+            view.cumulative_checkpoints_for_variable(17)
+                .map(|checkpoint| checkpoint.row_index)
+                .collect::<Vec<_>>(),
+            vec![5, 6]
+        );
+        for &row_index in view
+            .resource_slots()
+            .keys()
             .chain(view.cumulative_checkpoints().keys())
         {
             assert!(view.capacity_view(row_index).is_some());
             for &(variable_id, _) in &structure.rows[row_index].terms {
-                assert!(view.capacity_row_ids_for_variable(variable_id).contains(&row_index));
+                assert!(
+                    view.capacity_row_ids_for_variable(variable_id)
+                        .contains(&row_index)
+                );
             }
         }
-        assert_eq!(view.cumulative_resource(7).unwrap().checkpoint_rows, vec![5, 6]);
+        assert_eq!(
+            view.cumulative_resource(7).unwrap().checkpoint_rows,
+            vec![5, 6]
+        );
     }
 
     #[test]
@@ -446,10 +587,18 @@ mod semantic_view_tests {
         assert_eq!(view.variable_owner(17), Some(0));
         assert_eq!(view.choice_group_for_job(2).unwrap().row_index, 0);
         assert_eq!(view.job_domain(2).unwrap().choice_group, 0);
-        assert_eq!(view.job(2).unwrap().forced_candidate().unwrap().variable_id, 17);
+        assert_eq!(
+            view.job(2).unwrap().forced_candidate().unwrap().variable_id,
+            17
+        );
         assert!(view.effective_candidates(2).unwrap().is_empty());
         assert!(view.effective_candidates(9999).is_none());
-        assert_eq!(view.empty_job_domains().map(|domain| domain.job).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(
+            view.empty_job_domains()
+                .map(|domain| domain.job)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
         // Generic choice ownership is retained without pretending it is a job.
         assert_eq!(view.variable_owner(2001), Some(1));
         assert!(view.unlifted_variables().contains(&2001));
@@ -466,16 +615,32 @@ mod semantic_view_tests {
         let view = LiftedModel::build(&instance, &structure, None);
         for (&variable_id, expected_rows) in &structure.variable_rows {
             let effects = view.candidate_effects(variable_id).unwrap();
-            assert_eq!(effects.row_effects.iter().map(|effect| effect.row_index)
-                .collect::<Vec<_>>(), *expected_rows);
+            assert_eq!(
+                effects
+                    .row_effects
+                    .iter()
+                    .map(|effect| effect.row_index)
+                    .collect::<Vec<_>>(),
+                *expected_rows
+            );
             for effect in &effects.row_effects {
-                let coefficient = structure.rows[effect.row_index].terms.iter()
-                    .find(|(id, _)| *id == variable_id).unwrap().1;
+                let coefficient = structure.rows[effect.row_index]
+                    .terms
+                    .iter()
+                    .find(|(id, _)| *id == variable_id)
+                    .unwrap()
+                    .1;
                 assert_eq!(effects.effect_on_row(effect.row_index), Some(coefficient));
             }
         }
-        assert_eq!(view.candidate_effects(17).unwrap().effect_on_row(0), Some(2.0));
-        assert_eq!(view.candidate_effects(105).unwrap().effect_on_row(7), Some(-2.0));
+        assert_eq!(
+            view.candidate_effects(17).unwrap().effect_on_row(0),
+            Some(2.0)
+        );
+        assert_eq!(
+            view.candidate_effects(105).unwrap().effect_on_row(7),
+            Some(-2.0)
+        );
         assert!(view.candidate_effects(9001).unwrap().row_effects.is_empty());
     }
 }

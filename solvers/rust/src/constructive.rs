@@ -7,8 +7,8 @@ use crate::{
     bnb::FEASIBILITY_TOL,
     classify::{ClassifiedRow, Structure},
     lifted::{
-        CandidateEffects, ChoiceGroup, ConflictGroupId, CumulativeCheckpoint,
-        JobChoice, JobDomain, LiftedModel, ResourceSlot, StartCandidate,
+        CandidateEffects, ChoiceGroup, ConflictGroupId, CumulativeCheckpoint, JobChoice, JobDomain,
+        LiftedModel, ResourceSlot, StartCandidate,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -44,7 +44,11 @@ impl HeuristicState {
         &self.activities
     }
     pub fn row_violation(&self, structure: &Structure, row: usize) -> f64 {
-        violation(structure.rows[row].equality, structure.rows[row].rhs, self.activities[row])
+        violation(
+            structure.rows[row].equality,
+            structure.rows[row].rhs,
+            self.activities[row],
+        )
     }
     /// Signed rhs-a*x; for an equality this is a residual, not usable capacity.
     pub fn row_slack(&self, structure: &Structure, row: usize) -> f64 {
@@ -53,7 +57,9 @@ impl HeuristicState {
     /// Occupancy of a verified scaled at-most-one row. Derived from the single
     /// canonical activity, so conflict/resource caches cannot drift separately.
     pub fn conflict_occupancy(
-        &self, lifted: &LiftedModel<'_>, group: ConflictGroupId,
+        &self,
+        lifted: &LiftedModel<'_>,
+        group: ConflictGroupId,
     ) -> Option<f64> {
         let group = lifted.conflict_group(group)?;
         let rhs = lifted.structure().rows[group.row_index].rhs;
@@ -63,32 +69,123 @@ impl HeuristicState {
     fn conflict_blocked(&self, lifted: &LiftedModel<'_>, variable_id: u64) -> bool {
         // Every ConflictGroup coefficient is positive and equal to its RHS.
         // Any positive canonical activity means at least one selected member.
-        lifted.conflict_group_ids_for_variable(variable_id).iter()
+        lifted
+            .conflict_group_ids_for_variable(variable_id)
+            .iter()
             .any(|&row| self.activities[row] > 0.0)
     }
 
     fn select(&mut self, job: &PreparedJob<'_>, candidate: &PreparedCandidate<'_>) -> Result<()> {
         let job_id = job.choice.job;
-        ensure!(self.selected[&job_id].is_none(), "Job {job_id} is already assigned");
+        ensure!(
+            self.selected[&job_id].is_none(),
+            "Job {job_id} is already assigned"
+        );
         ensure!(
             job.owner.contains(candidate.start.variable_id)
                 && job.domain.candidate(candidate.start.time) == Some(&candidate.start)
                 && candidate.effects.variable_id == candidate.start.variable_id,
             "Candidate does not belong to this job's effective domain"
         );
-        ensure!(self.values.entries[&candidate.start.variable_id] == 0.0,
-            "Candidate binary was already selected");
+        ensure!(
+            self.values.entries[&candidate.start.variable_id] == 0.0,
+            "Candidate binary was already selected"
+        );
         let next_objective = self.objective + candidate.cost;
-        ensure!(next_objective.is_finite(), "Objective accumulation overflow");
+        ensure!(
+            next_objective.is_finite(),
+            "Objective accumulation overflow"
+        );
         // Check before mutation so failure cannot leave a partially updated state.
-        ensure!(candidate.effects.row_effects.iter().all(|effect|
-            (self.activities[effect.row_index] + effect.coefficient).is_finite()),
-            "Row activity accumulation overflow");
+        ensure!(
+            candidate
+                .effects
+                .row_effects
+                .iter()
+                .all(|effect| (self.activities[effect.row_index] + effect.coefficient).is_finite()),
+            "Row activity accumulation overflow"
+        );
         self.values.entries.insert(candidate.start.variable_id, 1.0);
         self.selected.insert(job_id, Some(candidate.start));
         self.objective = next_objective;
         for effect in &candidate.effects.row_effects {
             self.activities[effect.row_index] += effect.coefficient;
+        }
+        Ok(())
+    }
+
+    /// Atomically replace one selected lifted job/start by another effective-domain
+    /// candidate. Semantic repair uses this instead of mutating the state fields
+    /// directly, keeping the exactly-one job invariant and canonical row activities
+    /// synchronized in one place.
+    pub(crate) fn move_selection(
+        &mut self,
+        lifted: &LiftedModel<'_>,
+        job_id: i64,
+        from: StartCandidate,
+        to: StartCandidate,
+        objective_delta: f64,
+    ) -> Result<()> {
+        ensure!(from != to, "Repair move must change the selected start");
+        ensure!(
+            self.selected.get(&job_id).copied().flatten() == Some(from),
+            "Repair move source is not the current selection for job {job_id}"
+        );
+        let domain = lifted
+            .job_domain(job_id)
+            .context("Missing repair job domain")?;
+        ensure!(
+            domain.candidate(from.time) == Some(&from) && domain.candidate(to.time) == Some(&to),
+            "Repair move source or target is outside the effective job domain"
+        );
+
+        let owner = lifted
+            .choice_group_for_job(job_id)
+            .context("Missing repair job owner")?;
+        ensure!(
+            owner.contains(from.variable_id) && owner.contains(to.variable_id),
+            "Repair move candidates do not share the selected job owner"
+        );
+
+        let from_effects = lifted
+            .candidate_effects(from.variable_id)
+            .context("Missing source candidate effects")?;
+        let to_effects = lifted
+            .candidate_effects(to.variable_id)
+            .context("Missing target candidate effects")?;
+        ensure!(
+            self.values.entries.get(&from.variable_id).copied() == Some(1.0)
+                && self.values.entries.get(&to.variable_id).copied() == Some(0.0),
+            "Repair move binaries are inconsistent with the selected job state"
+        );
+
+        let affected = lifted
+            .affected_rows_for_move(job_id, from.time, to.time)
+            .context("Repair move candidates are absent from the lifted job")?;
+        let mut updated_activities = Vec::with_capacity(affected.len());
+        for row in affected {
+            let delta = to_effects.effect_on_row(row).unwrap_or(0.0)
+                - from_effects.effect_on_row(row).unwrap_or(0.0);
+            let next = self.activities[row] + delta;
+            ensure!(
+                next.is_finite(),
+                "Repair row activity accumulation overflow"
+            );
+            updated_activities.push((row, next));
+        }
+        let next_objective = self.objective + objective_delta;
+        ensure!(
+            next_objective.is_finite(),
+            "Repair objective accumulation overflow"
+        );
+
+        // Mutate only after every arithmetic/invariant check above succeeds.
+        self.values.entries.insert(from.variable_id, 0.0);
+        self.values.entries.insert(to.variable_id, 1.0);
+        self.selected.insert(job_id, Some(to));
+        self.objective = next_objective;
+        for (row, activity) in updated_activities {
+            self.activities[row] = activity;
         }
         Ok(())
     }
@@ -105,7 +202,10 @@ enum RowRole {
 }
 impl RowRole {
     fn is_capacity(self) -> bool {
-        matches!(self, Self::Conflict | Self::Cumulative | Self::Resource | Self::Capacity)
+        matches!(
+            self,
+            Self::Conflict | Self::Cumulative | Self::Resource | Self::Capacity
+        )
     }
 }
 
@@ -131,22 +231,47 @@ fn violation(equality: Equality, rhs: f64, activity: f64) -> f64 {
     }
 }
 fn row_scale(row: &ClassifiedRow) -> f64 {
-    let scale = row.terms.iter().fold(row.rhs.abs(), |s, &(_, a)| s.max(a.abs()));
+    let scale = row
+        .terms
+        .iter()
+        .fold(row.rhs.abs(), |s, &(_, a)| s.max(a.abs()));
     if scale == 0.0 { 1.0 } else { scale }
 }
 fn row_rules(lifted: &LiftedModel<'_>) -> Vec<RowRule> {
-    let job_owners: HashSet<_> = lifted.jobs().values().map(JobChoice::choice_group_id).collect();
-    lifted.structure().rows.iter().enumerate().map(|(r, row)| {
-        // Precedence classifies a canonical row ONCE, even if several views exist.
-        // No business names, classifier-tag rediscovery or inferred profiles here.
-        let role = if job_owners.contains(&r) { RowRole::Assignment }
-            else if lifted.conflict_group(r).is_some() { RowRole::Conflict }
-            else if lifted.cumulative_checkpoint(r).is_some() { RowRole::Cumulative }
-            else if lifted.resource_slot(r).is_some() { RowRole::Resource }
-            else if lifted.capacity_view(r).is_some() { RowRole::Capacity }
-            else { RowRole::Generic };
-        RowRule { role, rhs: row.rhs, equality: row.equality, scale: row_scale(row) }
-    }).collect()
+    let job_owners: HashSet<_> = lifted
+        .jobs()
+        .values()
+        .map(JobChoice::choice_group_id)
+        .collect();
+    lifted
+        .structure()
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(r, row)| {
+            // Precedence classifies a canonical row ONCE, even if several views exist.
+            // No business names, classifier-tag rediscovery or inferred profiles here.
+            let role = if job_owners.contains(&r) {
+                RowRole::Assignment
+            } else if lifted.conflict_group(r).is_some() {
+                RowRole::Conflict
+            } else if lifted.cumulative_checkpoint(r).is_some() {
+                RowRole::Cumulative
+            } else if lifted.resource_slot(r).is_some() {
+                RowRole::Resource
+            } else if lifted.capacity_view(r).is_some() {
+                RowRole::Capacity
+            } else {
+                RowRole::Generic
+            };
+            RowRule {
+                role,
+                rhs: row.rhs,
+                equality: row.equality,
+                scale: row_scale(row),
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -167,43 +292,73 @@ struct PreparedJob<'a> {
 }
 
 fn prepare_jobs<'a>(
-    lifted: &'a LiftedModel<'_>, costs: &HashMap<u64, f64>, sign: f64, rules: &[RowRule],
+    lifted: &'a LiftedModel<'_>,
+    costs: &HashMap<u64, f64>,
+    sign: f64,
+    rules: &[RowRule],
 ) -> Result<Vec<PreparedJob<'a>>> {
     let mut jobs = Vec::with_capacity(lifted.jobs().len());
     for choice in lifted.jobs().values() {
-        let owner = lifted.choice_group_for_job(choice.job).context("Missing job owner")?;
-        let domain = lifted.job_domain(choice.job).context("Missing effective job domain")?;
-        ensure!(domain.choice_group == owner.row_index, "Job domain and owner disagree");
+        let owner = lifted
+            .choice_group_for_job(choice.job)
+            .context("Missing job owner")?;
+        let domain = lifted
+            .job_domain(choice.job)
+            .context("Missing effective job domain")?;
+        ensure!(
+            domain.choice_group == owner.row_index,
+            "Job domain and owner disagree"
+        );
         let mut candidates = Vec::with_capacity(domain.effective_available.len());
         let mut affected = BTreeSet::new();
         for &start in &domain.effective_available {
-            let effects = lifted.candidate_effects(start.variable_id).context("Missing candidate effects")?;
+            let effects = lifted
+                .candidate_effects(start.variable_id)
+                .context("Missing candidate effects")?;
             for effect in &effects.row_effects {
                 if rules[effect.row_index].role != RowRole::Assignment {
                     affected.insert(effect.row_index);
                 }
             }
             candidates.push(PreparedCandidate {
-                start, cost: costs.get(&start.variable_id).copied().unwrap_or(0.0),
-                regret: 0.0, effects,
+                start,
+                cost: costs.get(&start.variable_id).copied().unwrap_or(0.0),
+                regret: 0.0,
+                effects,
             });
         }
         // Same per-job regret as v1, avoiding overflow in max_cost-min_cost.
         let cost_scale = candidates.iter().fold(0.0_f64, |s, c| s.max(c.cost.abs()));
         if cost_scale > 0.0 {
-            let low = candidates.iter().map(|c| sign * (c.cost / cost_scale)).fold(f64::INFINITY, f64::min);
-            let high = candidates.iter().map(|c| sign * (c.cost / cost_scale)).fold(f64::NEG_INFINITY, f64::max);
+            let low = candidates
+                .iter()
+                .map(|c| sign * (c.cost / cost_scale))
+                .fold(f64::INFINITY, f64::min);
+            let high = candidates
+                .iter()
+                .map(|c| sign * (c.cost / cost_scale))
+                .fold(f64::NEG_INFINITY, f64::max);
             if high > low {
                 for c in &mut candidates {
                     c.regret = (sign * (c.cost / cost_scale) - low) / (high - low);
                 }
             }
         }
-        jobs.push(PreparedJob { choice, owner, domain, candidates, affected_constraints: affected.len() });
+        jobs.push(PreparedJob {
+            choice,
+            owner,
+            domain,
+            candidates,
+            affected_constraints: affected.len(),
+        });
     }
-    jobs.sort_by(|a, b| a.candidates.len().cmp(&b.candidates.len())
-        .then_with(|| b.affected_constraints.cmp(&a.affected_constraints))
-        .then_with(|| a.choice.job.cmp(&b.choice.job)));
+    jobs.sort_by(|a, b| {
+        a.candidates
+            .len()
+            .cmp(&b.candidates.len())
+            .then_with(|| b.affected_constraints.cmp(&a.affected_constraints))
+            .then_with(|| a.choice.job.cmp(&b.choice.job))
+    });
     Ok(jobs)
 }
 
@@ -215,18 +370,31 @@ struct Score {
     resource_pressure: f64,
 }
 impl Score {
-    fn secondary(self) -> f64 { self.objective_regret + self.resource_pressure }
+    fn secondary(self) -> f64 {
+        self.objective_regret + self.resource_pressure
+    }
     fn compare(self, other: Self) -> std::cmp::Ordering {
-        self.violation_delta.total_cmp(&other.violation_delta)
+        self.violation_delta
+            .total_cmp(&other.violation_delta)
             .then_with(|| self.secondary().total_cmp(&other.secondary()))
     }
 }
-fn score(state: &HeuristicState, candidate: &PreparedCandidate<'_>, rules: &[RowRule]) -> Result<Score> {
-    let mut result = Score { violation_delta: 0.0, objective_regret: candidate.regret, resource_pressure: 0.0 };
+fn score(
+    state: &HeuristicState,
+    candidate: &PreparedCandidate<'_>,
+    rules: &[RowRule],
+) -> Result<Score> {
+    let mut result = Score {
+        violation_delta: 0.0,
+        objective_regret: candidate.regret,
+        resource_pressure: 0.0,
+    };
     for effect in &candidate.effects.row_effects {
         let r = effect.row_index;
         let rule = &rules[r];
-        if rule.role == RowRole::Assignment { continue; }
+        if rule.role == RowRole::Assignment {
+            continue;
+        }
         let old = state.activities[r];
         let new = old + effect.coefficient;
         ensure!(new.is_finite(), "Candidate row activity overflow");
@@ -238,7 +406,10 @@ fn score(state: &HeuristicState, candidate: &PreparedCandidate<'_>, rules: &[Row
             result.resource_pressure += delta * (2.0 * (old / rule.scale) + delta);
         }
     }
-    ensure!(result.violation_delta.is_finite() && result.secondary().is_finite(), "Non-finite candidate score");
+    ensure!(
+        result.violation_delta.is_finite() && result.secondary().is_finite(),
+        "Non-finite candidate score"
+    );
     Ok(result)
 }
 
@@ -246,15 +417,25 @@ fn score(state: &HeuristicState, candidate: &PreparedCandidate<'_>, rules: &[Row
 /// of OTHER unassigned jobs that this choice would newly block. Forbidden, bound-
 /// excluded, already blocked and same-owner starts do not count. No domain edit.
 fn future_conflict_loss(
-    state: &HeuristicState, lifted: &LiftedModel<'_>, candidate: &PreparedCandidate<'_>,
+    state: &HeuristicState,
+    lifted: &LiftedModel<'_>,
+    candidate: &PreparedCandidate<'_>,
     effective_owner_jobs: &HashMap<u64, i64>,
 ) -> usize {
     let owner = lifted.variable_owner(candidate.start.variable_id);
     let mut blocked = BTreeSet::new();
     for group in lifted.conflict_groups_for_variable(candidate.start.variable_id) {
-        for peer in group.peers(candidate.start.variable_id).into_iter().flatten() {
-            if lifted.variable_owner(peer) == owner { continue; }
-            let Some(&job) = effective_owner_jobs.get(&peer) else { continue; };
+        for peer in group
+            .peers(candidate.start.variable_id)
+            .into_iter()
+            .flatten()
+        {
+            if lifted.variable_owner(peer) == owner {
+                continue;
+            }
+            let Some(&job) = effective_owner_jobs.get(&peer) else {
+                continue;
+            };
             if state.selected[&job].is_none() && !state.conflict_blocked(lifted, peer) {
                 blocked.insert(peer);
             }
@@ -289,7 +470,9 @@ pub struct CumulativeBottleneck {
     pub violated_checkpoints: usize,
 }
 fn cumulative_bottlenecks(
-    state: &HeuristicState, lifted: &LiftedModel<'_>, rules: &[RowRule],
+    state: &HeuristicState,
+    lifted: &LiftedModel<'_>,
+    rules: &[RowRule],
 ) -> Vec<CumulativeBottleneck> {
     let mut result = Vec::new();
     for resource in lifted.cumulative_resources().values() {
@@ -299,17 +482,25 @@ fn cumulative_bottlenecks(
         for &r in &resource.checkpoint_rows {
             let slack = rules[r].rhs - state.activities[r];
             let normalized = slack / rules[r].scale;
-            if slack < -FEASIBILITY_TOL { violated_checkpoints += 1; }
+            if slack < -FEASIBILITY_TOL {
+                violated_checkpoints += 1;
+            }
             if worst.is_none_or(|(_, old)| normalized.total_cmp(&old).is_lt()) {
                 worst = Some((r, normalized));
             }
         }
         if let Some((r, normalized_slack)) = worst {
-            let checkpoint = lifted.cumulative_checkpoint(r).expect("resource rows are checkpoints");
+            let checkpoint = lifted
+                .cumulative_checkpoint(r)
+                .expect("resource rows are checkpoints");
             result.push(CumulativeBottleneck {
-                part: resource.part, through_time: checkpoint.through_time, row_index: r,
+                part: resource.part,
+                through_time: checkpoint.through_time,
+                row_index: r,
                 constraint_id: lifted.structure().rows[r].constraint_id,
-                slack: rules[r].rhs - state.activities[r], normalized_slack, violated_checkpoints,
+                slack: rules[r].rhs - state.activities[r],
+                normalized_slack,
+                violated_checkpoints,
             });
         }
     }
@@ -341,7 +532,9 @@ pub struct ConstructionDiagnostics {
 impl ConstructionDiagnostics {
     pub fn to_json(&self) -> Value {
         let mut families = BTreeMap::<&str, usize>::new();
-        for row in &self.violated_rows { *families.entry(row.family).or_default() += 1; }
+        for row in &self.violated_rows {
+            *families.entry(row.family).or_default() += 1;
+        }
         json!({
             "jobs_total": self.jobs_total, "jobs_assigned": self.jobs_assigned,
             "unassigned_jobs": self.unassigned_jobs, "complete": self.complete,
@@ -366,7 +559,9 @@ pub struct ConstructedCandidate {
 }
 impl ConstructedCandidate {
     pub fn feasible_incumbent(&self) -> Option<&State> {
-        self.diagnostics.initially_feasible.then_some(self.state.assignment())
+        self.diagnostics
+            .initially_feasible
+            .then_some(self.state.assignment())
     }
 }
 
@@ -374,19 +569,42 @@ impl ConstructedCandidate {
 /// Non-job binaries retain deterministic defaults. Original OMMX evaluation is
 /// the final feasibility gate; semantic views never certify a whole solution.
 pub fn construct(instance: &Instance, lifted: &LiftedModel<'_>) -> Result<ConstructedCandidate> {
-    ensure!(instance.objective().as_linear().is_some(), "Construction requires a linear objective");
-    ensure!(instance.removed_constraints().is_empty(), "Construction requires an untransformed model");
+    ensure!(
+        instance.objective().as_linear().is_some(),
+        "Construction requires a linear objective"
+    );
+    ensure!(
+        instance.removed_constraints().is_empty(),
+        "Construction requires an untransformed model"
+    );
     let rules = row_rules(lifted);
     let mut costs = HashMap::<u64, f64>::new();
     for (id, c) in instance.objective().linear_terms() {
-        ensure!(c.into_inner().is_finite(), "Non-finite objective coefficient");
+        ensure!(
+            c.into_inner().is_finite(),
+            "Non-finite objective coefficient"
+        );
         *costs.entry(id.into_inner()).or_default() += c.into_inner();
     }
-    ensure!(costs.values().all(|c| c.is_finite()), "Objective coefficient accumulation overflow");
-    let sign = if instance.sense() == Sense::Minimize { 1.0 } else { -1.0 };
+    ensure!(
+        costs.values().all(|c| c.is_finite()),
+        "Objective coefficient accumulation overflow"
+    );
+    let sign = if instance.sense() == Sense::Minimize {
+        1.0
+    } else {
+        -1.0
+    };
     let jobs = prepare_jobs(lifted, &costs, sign, &rules)?;
-    let effective_owner_jobs: HashMap<_, _> = jobs.iter().flat_map(|j|
-        j.domain.effective_available.iter().map(move |c| (c.variable_id, j.choice.job))).collect();
+    let effective_owner_jobs: HashMap<_, _> = jobs
+        .iter()
+        .flat_map(|j| {
+            j.domain
+                .effective_available
+                .iter()
+                .map(move |c| (c.variable_id, j.choice.job))
+        })
+        .collect();
     let mut state = HeuristicState {
         selected: lifted.jobs().keys().map(|&j| (j, None)).collect(),
         values: State::from(HashMap::<u64, f64>::new()),
@@ -395,28 +613,40 @@ pub fn construct(instance: &Instance, lifted: &LiftedModel<'_>) -> Result<Constr
     };
     for (id, variable) in instance.decision_variables() {
         let id = id.into_inner();
-        ensure!(variable.kind() == Kind::Binary && variable.substituted_value().is_none(),
-            "Construction supports unsubstituted binary variables only");
+        ensure!(
+            variable.kind() == Kind::Binary && variable.substituted_value().is_none(),
+            "Construction supports unsubstituted binary variables only"
+        );
         let (lo, hi) = (variable.bound().lower(), variable.bound().upper());
         let zero = lo <= 0.0 && 0.0 <= hi;
         let one = lo <= 1.0 && 1.0 <= hi;
         ensure!(zero || one, "Variable {id} has an empty binary domain");
-        let scheduled = lifted.variable_owner(id).is_some_and(|r| rules[r].role == RowRole::Assignment);
+        let scheduled = lifted
+            .variable_owner(id)
+            .is_some_and(|r| rules[r].role == RowRole::Assignment);
         // Group ownership, including excluded options, comes from ChoiceGroup.
         // A forced-one job still starts unset and is selected exactly once below.
-        let value = if scheduled || lifted.is_forbidden_start(id) || zero { 0.0 } else { 1.0 };
+        let value = if scheduled || lifted.is_forbidden_start(id) || zero {
+            0.0
+        } else {
+            1.0
+        };
         state.values.entries.insert(id, value);
         state.objective += costs.get(&id).copied().unwrap_or(0.0) * value;
         if value != 0.0 {
             // Even unlifted baseline contributions use the shared effect cache.
-            let effects = lifted.candidate_effects(id).context("Missing baseline effects")?;
+            let effects = lifted
+                .candidate_effects(id)
+                .context("Missing baseline effects")?;
             for effect in &effects.row_effects {
                 state.activities[effect.row_index] += effect.coefficient * value;
             }
         }
     }
-    ensure!(state.objective.is_finite() && state.activities.iter().all(|a| a.is_finite()),
-        "Initial activity/objective overflow");
+    ensure!(
+        state.objective.is_finite() && state.activities.iter().all(|a| a.is_finite()),
+        "Initial activity/objective overflow"
+    );
 
     let mut candidates_scored = 0;
     for job in &jobs {
@@ -431,24 +661,48 @@ pub fn construct(instance: &Instance, lifted: &LiftedModel<'_>) -> Result<Constr
                     std::cmp::Ordering::Less => true,
                     std::cmp::Ordering::Greater => false,
                     std::cmp::Ordering::Equal => {
-                        let loss = future_conflict_loss(&state, lifted, candidate, &effective_owner_jobs);
+                        let loss =
+                            future_conflict_loss(&state, lifted, candidate, &effective_owner_jobs);
                         candidate_loss = Some(loss);
-                        let previous = *old_loss.get_or_insert_with(||
-                            future_conflict_loss(&state, lifted, &job.candidates[*old], &effective_owner_jobs));
+                        let previous = *old_loss.get_or_insert_with(|| {
+                            future_conflict_loss(
+                                &state,
+                                lifted,
+                                &job.candidates[*old],
+                                &effective_owner_jobs,
+                            )
+                        });
                         (loss, candidate.start.time, candidate.start.variable_id)
-                            < (previous, job.candidates[*old].start.time, job.candidates[*old].start.variable_id)
+                            < (
+                                previous,
+                                job.candidates[*old].start.time,
+                                job.candidates[*old].start.variable_id,
+                            )
                     }
                 }
-            } else { true };
-            if better { best = Some((i, candidate_score, candidate_loss)); }
+            } else {
+                true
+            };
+            if better {
+                best = Some((i, candidate_score, candidate_loss));
+            }
         }
-        if let Some((i, _, _)) = best { state.select(job, &job.candidates[i])?; }
+        if let Some((i, _, _)) = best {
+            state.select(job, &job.candidates[i])?;
+        }
     }
 
-    let unassigned_jobs: Vec<_> = state.selected.iter().filter_map(|(&j, c)| c.is_none().then_some(j)).collect();
+    let unassigned_jobs: Vec<_> = state
+        .selected
+        .iter()
+        .filter_map(|(&j, c)| c.is_none().then_some(j))
+        .collect();
     let complete = unassigned_jobs.is_empty();
     let checked = instance.evaluate(&state.values, ATol::new(FEASIBILITY_TOL)?)?;
-    ensure!(checked.objective().is_finite(), "Non-finite original-model objective");
+    ensure!(
+        checked.objective().is_finite(),
+        "Non-finite original-model objective"
+    );
     let mut violated_rows = Vec::new();
     let mut total_violation = 0.0;
     let mut max_violation = 0.0_f64;
@@ -460,26 +714,42 @@ pub fn construct(instance: &Instance, lifted: &LiftedModel<'_>) -> Result<Constr
             max_violation = max_violation.max(v);
             total_normalized_violation += v / rules[r].scale;
             violated_rows.push(ViolatedRow {
-                row_index: r, constraint_id: row.constraint_id, family: row.classification.kind.family(),
-                activity: state.activities[r], rhs: row.rhs, violation: v,
+                row_index: r,
+                constraint_id: row.constraint_id,
+                family: row.classification.kind.family(),
+                activity: state.activities[r],
+                rhs: row.rhs,
+                violation: v,
                 conflict_group: lifted.conflict_group(r).map(|g| g.row_index),
                 resource_slot: lifted.resource_slot(r).cloned(),
                 cumulative_checkpoint: lifted.cumulative_checkpoint(r).copied(),
             });
         }
     }
-    ensure!(total_violation.is_finite() && total_normalized_violation.is_finite(),
-        "Violation diagnostic accumulation overflow");
+    ensure!(
+        total_violation.is_finite() && total_normalized_violation.is_finite(),
+        "Violation diagnostic accumulation overflow"
+    );
     let diagnostics = ConstructionDiagnostics {
-        jobs_total: jobs.len(), jobs_assigned: jobs.len() - unassigned_jobs.len(), unassigned_jobs,
-        job_order: jobs.iter().map(|j| j.choice.job).collect(), candidates_scored,
-        fixed_zero_candidates_excluded: jobs.iter().map(|j|
-            j.domain.bounds_available.len() - j.domain.effective_available.len()).sum(),
+        jobs_total: jobs.len(),
+        jobs_assigned: jobs.len() - unassigned_jobs.len(),
+        unassigned_jobs,
+        job_order: jobs.iter().map(|j| j.choice.job).collect(),
+        candidates_scored,
+        fixed_zero_candidates_excluded: jobs
+            .iter()
+            .map(|j| j.domain.bounds_available.len() - j.domain.effective_available.len())
+            .sum(),
         unlifted_variables: lifted.unlifted_variables().len(),
         generic_choice_groups: lifted.choice_groups().len() - jobs.len(),
-        complete, initially_feasible: complete && checked.feasible(),
-        bounds_feasible: checked.feasible_decision_variables(), objective: *checked.objective(),
-        violated_rows, total_violation, max_violation, total_normalized_violation,
+        complete,
+        initially_feasible: complete && checked.feasible(),
+        bounds_feasible: checked.feasible_decision_variables(),
+        objective: *checked.objective(),
+        violated_rows,
+        total_violation,
+        max_violation,
+        total_normalized_violation,
         cumulative_bottlenecks: cumulative_bottlenecks(&state, lifted, &rules),
     };
     Ok(ConstructedCandidate { state, diagnostics })
@@ -487,5 +757,4 @@ pub fn construct(instance: &Instance, lifted: &LiftedModel<'_>) -> Result<Constr
 
 #[cfg(test)]
 #[path = "solver_tests/constructive_test.rs"]
-
 mod tests;

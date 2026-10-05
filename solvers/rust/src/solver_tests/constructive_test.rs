@@ -1,5 +1,5 @@
 use super::*;
-use crate::classify::{classify, ConstraintKind};
+use crate::classify::{ConstraintKind, classify};
 use ommx::{Bound, Constraint, DecisionVariable, Function, VariableID, coeff, linear};
 
 fn expression(terms: &[(u64, f64)], constant: f64) -> Function {
@@ -425,7 +425,10 @@ fn score_uses_normalized_violation_regret_and_quadratic_pressure() -> Result<()>
     let lifted = LiftedModel::build(&instance, &structure, None);
     let rules = row_rules(&lifted);
     let c = PreparedCandidate {
-        start: StartCandidate { time: 0, variable_id: 17 },
+        start: StartCandidate {
+            time: 0,
+            variable_id: 17,
+        },
         cost: 0.0,
         regret: 0.25,
         effects: lifted.candidate_effects(17).unwrap(),
@@ -458,15 +461,23 @@ fn deterministic_across_rebuilt_hash_maps_and_solver_seeds() -> Result<()> {
     Ok(())
 }
 
-
 fn objective_costs(instance: &Instance) -> HashMap<u64, f64> {
-    instance.objective().linear_terms().map(|(id, c)| (id.into_inner(), c.into_inner())).collect()
+    instance
+        .objective()
+        .linear_terms()
+        .map(|(id, c)| (id.into_inner(), c.into_inner()))
+        .collect()
 }
 fn empty_state(instance: &Instance, lifted: &LiftedModel<'_>) -> HeuristicState {
     HeuristicState {
         selected: lifted.jobs().keys().map(|&j| (j, None)).collect(),
-        values: State::from(instance.decision_variables().keys()
-            .map(|id| (id.into_inner(), 0.0)).collect::<HashMap<_, _>>()),
+        values: State::from(
+            instance
+                .decision_variables()
+                .keys()
+                .map(|id| (id.into_inner(), 0.0))
+                .collect::<HashMap<_, _>>(),
+        ),
         objective: instance.objective().constant_term(),
         activities: vec![0.0; lifted.structure().rows.len()],
     }
@@ -481,21 +492,35 @@ fn named(mut constraint: Constraint, name: &str, subscripts: &[i64]) -> Constrai
 // Duplicate forbidding rows forbid one start once, with both sources preserved.
 #[test]
 fn preparation_borrows_semantic_objects_and_keeps_forbidden_provenance() -> Result<()> {
-    let instance = two_jobs(vec![
-        row(30, true, &[(17, 2.0)], 0.0),
-        row(40, false, &[(17, 3.0)], 0.0),
-    ], &[(17, -100.0)]);
+    let instance = two_jobs(
+        vec![
+            row(30, true, &[(17, 2.0)], 0.0),
+            row(40, false, &[(17, 3.0)], 0.0),
+        ],
+        &[(17, -100.0)],
+    );
     let structure = classify(&instance)?;
     let lifted = LiftedModel::build(&instance, &structure, None);
-    let jobs = prepare_jobs(&lifted, &objective_costs(&instance), 1.0, &row_rules(&lifted))?;
+    let jobs = prepare_jobs(
+        &lifted,
+        &objective_costs(&instance),
+        1.0,
+        &row_rules(&lifted),
+    )?;
     let job = jobs.iter().find(|j| j.choice.job == 2).unwrap();
-    assert!(std::ptr::eq(job.owner, lifted.choice_group_for_job(2).unwrap()));
+    assert!(std::ptr::eq(
+        job.owner,
+        lifted.choice_group_for_job(2).unwrap()
+    ));
     assert!(std::ptr::eq(job.domain, lifted.job_domain(2).unwrap()));
     assert_eq!(job.choice.candidates.len(), 2); // Bounds-only compatibility view.
     assert_eq!(job.candidates.len(), 1); // Actual effective domain.
     assert_eq!(job.owner.variable_ids, vec![17, 901]);
     assert_eq!(job.candidates[0].start.variable_id, 901);
-    assert!(std::ptr::eq(job.candidates[0].effects, lifted.candidate_effects(901).unwrap()));
+    assert!(std::ptr::eq(
+        job.candidates[0].effects,
+        lifted.candidate_effects(901).unwrap()
+    ));
     assert_eq!(lifted.forbidden_start(17).unwrap().source_rows, vec![2, 3]);
     let result = construct(&instance, &lifted)?;
     assert_eq!(result.diagnostics.fixed_zero_candidates_excluded, 1);
@@ -507,9 +532,14 @@ fn preparation_borrows_semantic_objects_and_keeps_forbidden_provenance() -> Resu
 // updated once, with its actual scale (3), never charged once per annotation.
 #[test]
 fn overlapping_views_share_one_activity_and_one_penalty() -> Result<()> {
-    let instance = two_jobs(vec![named(
-        row(30, false, &[(17, 3.0), (33, 3.0)], 3.0), "line_capacity", &[4, 0],
-    )], &[]);
+    let instance = two_jobs(
+        vec![named(
+            row(30, false, &[(17, 3.0), (33, 3.0)], 3.0),
+            "line_capacity",
+            &[4, 0],
+        )],
+        &[],
+    );
     let structure = classify(&instance)?;
     let lifted = LiftedModel::build(&instance, &structure, None);
     let rules = row_rules(&lifted);
@@ -518,9 +548,17 @@ fn overlapping_views_share_one_activity_and_one_penalty() -> Result<()> {
     assert!(lifted.resource_slot(2).is_some());
     let jobs = prepare_jobs(&lifted, &objective_costs(&instance), 1.0, &rules)?;
     let first = jobs.iter().find(|j| j.choice.job == 2).unwrap();
-    let c1 = first.candidates.iter().find(|c| c.start.variable_id == 17).unwrap();
+    let c1 = first
+        .candidates
+        .iter()
+        .find(|c| c.start.variable_id == 17)
+        .unwrap();
     let second = jobs.iter().find(|j| j.choice.job == 8).unwrap();
-    let c2 = second.candidates.iter().find(|c| c.start.variable_id == 33).unwrap();
+    let c2 = second
+        .candidates
+        .iter()
+        .find(|c| c.start.variable_id == 33)
+        .unwrap();
     let mut state = empty_state(&instance, &lifted);
     let before = score(&state, c1, &rules)?;
     assert_eq!(before.resource_pressure, 1.0);
@@ -539,14 +577,26 @@ fn overlapping_views_share_one_activity_and_one_penalty() -> Result<()> {
 // Only when violation and cost+pressure tie, avoid consuming more future starts.
 #[test]
 fn semantic_tie_break_preserves_more_future_start_options() -> Result<()> {
-    let instance = model(variables(&[(10, 1, 0), (20, 1, 1), (30, 2, 0),
-        (40, 2, 1), (50, 3, 0), (60, 3, 1)]), vec![
-        row(1, true, &[(10, 1.0), (20, 1.0)], 1.0),
-        row(2, true, &[(30, 1.0), (40, 1.0)], 1.0),
-        row(3, true, &[(50, 1.0), (60, 1.0)], 1.0),
-        row(100, false, &[(10, 1.0), (30, 1.0), (50, 1.0)], 1.0),
-        row(110, false, &[(20, 1.0), (40, 1.0)], 1.0),
-    ], &[], 0.0, Sense::Minimize);
+    let instance = model(
+        variables(&[
+            (10, 1, 0),
+            (20, 1, 1),
+            (30, 2, 0),
+            (40, 2, 1),
+            (50, 3, 0),
+            (60, 3, 1),
+        ]),
+        vec![
+            row(1, true, &[(10, 1.0), (20, 1.0)], 1.0),
+            row(2, true, &[(30, 1.0), (40, 1.0)], 1.0),
+            row(3, true, &[(50, 1.0), (60, 1.0)], 1.0),
+            row(100, false, &[(10, 1.0), (30, 1.0), (50, 1.0)], 1.0),
+            row(110, false, &[(20, 1.0), (40, 1.0)], 1.0),
+        ],
+        &[],
+        0.0,
+        Sense::Minimize,
+    );
     let result = run(&instance)?;
     assert_eq!(result.diagnostics.job_order, vec![1, 2, 3]);
     assert_eq!(chosen(&result, 1), 20); // Blocks one future option instead of two.
@@ -558,29 +608,66 @@ fn semantic_tie_break_preserves_more_future_start_options() -> Result<()> {
 // forbidden starts, already blocked starts and jobs that have already been chosen.
 #[test]
 fn conflict_tie_break_counts_only_distinct_new_losses_of_unassigned_jobs() -> Result<()> {
-    let instance = model(variables(&[(10, 1, 0), (20, 1, 1), (30, 2, 0),
-        (40, 2, 1), (50, 2, 2), (60, 3, 0)]), vec![
-        row(1, true, &[(10, 1.0), (20, 1.0)], 1.0),
-        row(2, true, &[(30, 1.0), (40, 1.0), (50, 1.0)], 1.0),
-        row(3, true, &[(60, 1.0)], 1.0),
-        row(4, true, &[(40, 1.0)], 0.0),
-        row(100, false, &[(10, 1.0), (20, 1.0), (30, 1.0), (40, 1.0)], 1.0),
-        row(110, false, &[(10, 1.0), (30, 1.0), (50, 1.0)], 1.0),
-        row(120, false, &[(50, 1.0), (60, 1.0)], 1.0),
-    ], &[], 0.0, Sense::Minimize);
+    let instance = model(
+        variables(&[
+            (10, 1, 0),
+            (20, 1, 1),
+            (30, 2, 0),
+            (40, 2, 1),
+            (50, 2, 2),
+            (60, 3, 0),
+        ]),
+        vec![
+            row(1, true, &[(10, 1.0), (20, 1.0)], 1.0),
+            row(2, true, &[(30, 1.0), (40, 1.0), (50, 1.0)], 1.0),
+            row(3, true, &[(60, 1.0)], 1.0),
+            row(4, true, &[(40, 1.0)], 0.0),
+            row(
+                100,
+                false,
+                &[(10, 1.0), (20, 1.0), (30, 1.0), (40, 1.0)],
+                1.0,
+            ),
+            row(110, false, &[(10, 1.0), (30, 1.0), (50, 1.0)], 1.0),
+            row(120, false, &[(50, 1.0), (60, 1.0)], 1.0),
+        ],
+        &[],
+        0.0,
+        Sense::Minimize,
+    );
     let structure = classify(&instance)?;
     let lifted = LiftedModel::build(&instance, &structure, None);
-    let jobs = prepare_jobs(&lifted, &objective_costs(&instance), 1.0, &row_rules(&lifted))?;
-    let owners: HashMap<_, _> = jobs.iter().flat_map(|j| j.domain.effective_available.iter()
-        .map(move |c| (c.variable_id, j.choice.job))).collect();
+    let jobs = prepare_jobs(
+        &lifted,
+        &objective_costs(&instance),
+        1.0,
+        &row_rules(&lifted),
+    )?;
+    let owners: HashMap<_, _> = jobs
+        .iter()
+        .flat_map(|j| {
+            j.domain
+                .effective_available
+                .iter()
+                .map(move |c| (c.variable_id, j.choice.job))
+        })
+        .collect();
     let mut state = empty_state(&instance, &lifted);
     let third = jobs.iter().find(|j| j.choice.job == 3).unwrap();
     state.select(third, &third.candidates[0])?; // Blocks 50, which should not count again.
     let first = jobs.iter().find(|j| j.choice.job == 1).unwrap();
-    let c = first.candidates.iter().find(|c| c.start.variable_id == 10).unwrap();
+    let c = first
+        .candidates
+        .iter()
+        .find(|c| c.start.variable_id == 10)
+        .unwrap();
     assert_eq!(future_conflict_loss(&state, &lifted, c, &owners), 1); // Only 30.
     let second = jobs.iter().find(|j| j.choice.job == 2).unwrap();
-    let chosen = second.candidates.iter().find(|c| c.start.variable_id == 30).unwrap();
+    let chosen = second
+        .candidates
+        .iter()
+        .find(|c| c.start.variable_id == 30)
+        .unwrap();
     state.select(second, chosen)?;
     assert_eq!(future_conflict_loss(&state, &lifted, c, &owners), 0);
     Ok(())
@@ -588,14 +675,45 @@ fn conflict_tie_break_counts_only_distinct_new_losses_of_unassigned_jobs() -> Re
 
 fn stock_model(forced: bool) -> Result<Instance> {
     let mut vars = variables(&[(10, 1, 0), (20, 1, 1), (30, 2, 0), (40, 2, 1)]);
-    if forced { fix(&mut vars, 10, 1.0)?; fix(&mut vars, 30, 1.0)?; }
-    Ok(model(vars, vec![
-        row(1, true, &[(10, 1.0), (20, 1.0)], 1.0),
-        row(2, true, &[(30, 1.0), (40, 1.0)], 1.0),
-        named(row(100, false, &[(10, 2.0), (30, 3.0)], 4.0), "cumulative_parts_stock", &[7, 0]),
-        named(row(110, false, &[(10, 9.0), (20, 9.0), (30, 1.0), (40, 1.0)], 12.0), "cumulative_parts_stock", &[7, 1]),
-        named(row(120, false, &[(10, 9.0), (20, 9.0), (30, 1.0), (40, 1.0)], 10.0), "cumulative_parts_stock", &[7, 1]),
-    ], &[], 0.0, Sense::Minimize))
+    if forced {
+        fix(&mut vars, 10, 1.0)?;
+        fix(&mut vars, 30, 1.0)?;
+    }
+    Ok(model(
+        vars,
+        vec![
+            row(1, true, &[(10, 1.0), (20, 1.0)], 1.0),
+            row(2, true, &[(30, 1.0), (40, 1.0)], 1.0),
+            named(
+                row(100, false, &[(10, 2.0), (30, 3.0)], 4.0),
+                "cumulative_parts_stock",
+                &[7, 0],
+            ),
+            named(
+                row(
+                    110,
+                    false,
+                    &[(10, 9.0), (20, 9.0), (30, 1.0), (40, 1.0)],
+                    12.0,
+                ),
+                "cumulative_parts_stock",
+                &[7, 1],
+            ),
+            named(
+                row(
+                    120,
+                    false,
+                    &[(10, 9.0), (20, 9.0), (30, 1.0), (40, 1.0)],
+                    10.0,
+                ),
+                "cumulative_parts_stock",
+                &[7, 1],
+            ),
+        ],
+        &[],
+        0.0,
+        Sense::Minimize,
+    ))
 }
 
 // Different weights across checkpoints and duplicate checkpoint times are legal
@@ -605,11 +723,18 @@ fn cumulative_scoring_uses_each_actual_checkpoint_without_profile_assumptions() 
     let instance = stock_model(false)?;
     let structure = classify(&instance)?;
     let lifted = LiftedModel::build(&instance, &structure, None);
-    assert_eq!(lifted.cumulative_resource(7).unwrap().checkpoint_rows, vec![2, 3, 4]);
+    assert_eq!(
+        lifted.cumulative_resource(7).unwrap().checkpoint_rows,
+        vec![2, 3, 4]
+    );
     let rules = row_rules(&lifted);
     let jobs = prepare_jobs(&lifted, &objective_costs(&instance), 1.0, &rules)?;
     let job = jobs.iter().find(|j| j.choice.job == 1).unwrap();
-    let c = job.candidates.iter().find(|c| c.start.variable_id == 10).unwrap();
+    let c = job
+        .candidates
+        .iter()
+        .find(|c| c.start.variable_id == 10)
+        .unwrap();
     let state = empty_state(&instance, &lifted);
     assert_eq!(c.effects.effect_on_row(2), Some(2.0));
     assert_eq!(c.effects.effect_on_row(3), Some(9.0));
@@ -646,8 +771,16 @@ fn cumulative_bottleneck_diagnostics_retain_part_time_and_original_row() -> Resu
 fn forbidden_forced_start_is_not_resurrected_from_bounds_only_candidates() -> Result<()> {
     let mut vars = variables(&[(10, 1, 0), (20, 1, 1)]);
     fix(&mut vars, 10, 1.0)?;
-    let instance = model(vars, vec![row(1, true, &[(10, 1.0), (20, 1.0)], 1.0),
-        row(2, true, &[(10, 1.0)], 0.0)], &[], 0.0, Sense::Minimize);
+    let instance = model(
+        vars,
+        vec![
+            row(1, true, &[(10, 1.0), (20, 1.0)], 1.0),
+            row(2, true, &[(10, 1.0)], 0.0),
+        ],
+        &[],
+        0.0,
+        Sense::Minimize,
+    );
     let structure = classify(&instance)?;
     let lifted = LiftedModel::build(&instance, &structure, None);
     assert!(lifted.job(1).unwrap().forced_candidate().is_some());
@@ -668,8 +801,16 @@ fn generic_choice_group_ownership_is_not_confused_with_scheduled_jobs() -> Resul
     vars.insert(90.into(), DecisionVariable::binary(90.into()));
     vars.insert(91.into(), DecisionVariable::binary(91.into()));
     fix(&mut vars, 90, 1.0)?;
-    let instance = model(vars, vec![row(1, true, &[(10, 1.0), (20, 1.0)], 1.0),
-        row(2, true, &[(90, 1.0), (91, 1.0)], 1.0)], &[], 0.0, Sense::Minimize);
+    let instance = model(
+        vars,
+        vec![
+            row(1, true, &[(10, 1.0), (20, 1.0)], 1.0),
+            row(2, true, &[(90, 1.0), (91, 1.0)], 1.0),
+        ],
+        &[],
+        0.0,
+        Sense::Minimize,
+    );
     let result = run(&instance)?;
     assert_eq!(result.diagnostics.jobs_total, 1);
     assert_eq!(result.diagnostics.generic_choice_groups, 1);

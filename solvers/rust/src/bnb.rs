@@ -54,6 +54,7 @@ pub struct Statistics {
     pub pruned_infeasible: u64,
     pub pruned_bound: u64,
     pub incumbent_updates: u64,
+    pub warm_start_accepted: bool,
     pub max_depth: usize,
     pub peak_open_nodes: usize,
     pub first_feasible_seconds: Option<f64>,
@@ -91,6 +92,7 @@ impl SearchReport {
             "nodes": s.nodes, "lp_solves": s.lp_solves, "branches": s.branches,
             "pruned_infeasible": s.pruned_infeasible, "pruned_bound": s.pruned_bound,
             "incumbent_updates": s.incumbent_updates, "max_depth": s.max_depth,
+            "warm_start_accepted": s.warm_start_accepted,
             "peak_open_nodes": s.peak_open_nodes,
             "first_feasible_seconds": s.first_feasible_seconds,
             "setup_seconds": s.setup_seconds, "lp_seconds": s.lp_seconds,
@@ -113,6 +115,7 @@ struct Node {
     depth: usize,
 }
 
+/// Run plain B&B without an initial incumbent or any constructive heuristic.
 pub fn solve_with_report(instance: &Instance, time_limit: f64, seed: u64) -> Result<SearchReport> {
     solve_with_options(
         instance,
@@ -124,18 +127,83 @@ pub fn solve_with_report(instance: &Instance, time_limit: f64, seed: u64) -> Res
     )
 }
 
+/// Primal incumbent warm start. This is not an LP basis warm start: all original
+/// constraints remain in the search, and no variables are fixed to the seed.
+/// The seed is validated and its objective recomputed before any bound pruning.
+/// Passing None runs the same plain B&B as solve_with_report.
+pub fn solve_with_report_and_incumbent(
+    instance: &Instance,
+    time_limit: f64,
+    seed: u64,
+    incumbent: Option<&State>,
+) -> Result<SearchReport> {
+    solve_with_options_and_incumbent(
+        instance,
+        Options {
+            time_limit,
+            node_limit: None,
+            seed,
+        },
+        incumbent,
+    )
+}
+
+/// Run plain B&B with explicit limits and no initial incumbent.
 pub fn solve_with_options(instance: &Instance, options: Options) -> Result<SearchReport> {
+    solve_with_options_and_incumbent(instance, options, None)
+}
+
+pub fn solve_with_options_and_incumbent(
+    instance: &Instance,
+    options: Options,
+    incumbent: Option<&State>,
+) -> Result<SearchReport> {
     let start = Instant::now();
     validate_input(instance, options)?;
-    // construct once: zero budget needs no LP object at all.
+    // Lazily construct once: zero budget still returns a validated seed without an LP.
     let mut lp = None;
-    search(instance, options, start, |bounds, remaining| {
+    search_with_incumbent(instance, options, start, incumbent, |bounds, remaining| {
         if lp.is_none() {
             lp = Some(LpRelaxation::new(instance)?);
         }
         let remaining = remaining.min(options.time_limit - start.elapsed().as_secs_f64());
         lp.as_mut().unwrap().solve(bounds, remaining.max(0.0))
     })
+}
+
+/// Reject missing/extra IDs, nonfinite or nonbinary entries, and any original-
+/// model violation. Invalid supplied seeds are errors, never pruning cutoffs.
+fn validate_incumbent(instance: &Instance, state: &State) -> Result<f64> {
+    ensure!(
+        state.entries.len() == instance.decision_variables().len(),
+        "Warm start must contain exactly the original decision variables"
+    );
+    for (id, variable) in instance.decision_variables() {
+        let id = id.into_inner();
+        let value = state
+            .entries
+            .get(&id)
+            .ok_or_else(|| anyhow::anyhow!("Warm start omitted variable {id}"))?;
+        ensure!(
+            value.is_finite() && (*value == 0.0 || *value == 1.0),
+            "Warm start must be binary and finite for variable {id}"
+        );
+        ensure!(
+            *value >= variable.bound().lower() - FEASIBILITY_TOL
+                && *value <= variable.bound().upper() + FEASIBILITY_TOL,
+            "Warm start violates the original bounds for variable {id}"
+        );
+    }
+    let checked = instance.evaluate(state, ATol::new(FEASIBILITY_TOL)?)?;
+    ensure!(
+        checked.feasible(),
+        "Warm start is infeasible in the original model"
+    );
+    ensure!(
+        checked.objective().is_finite(),
+        "Warm start objective is non-finite"
+    );
+    Ok(*checked.objective())
 }
 
 //REJECT UNSUPPORTED PROBLEMS
@@ -175,12 +243,27 @@ fn validate_input(instance: &Instance, options: Options) -> Result<()> {
     Ok(())
 }
 
-//MAIN BNB LOOP
-// the closure is also a test seam for interrupted LP results.
+// Preserve the original cold-search test seam for existing bnb_test.rs tests.
+#[cfg(test)]
 fn search<F>(
     instance: &Instance,
     options: Options,
     start: Instant,
+    solve_lp: F,
+) -> Result<SearchReport>
+where
+    F: FnMut(&Bounds, f64) -> Result<LpResult>,
+{
+    search_with_incumbent(instance, options, start, None, solve_lp)
+}
+
+//MAIN BNB LOOP
+// Both entry points share this loop; only the initial primal incumbent differs.
+fn search_with_incumbent<F>(
+    instance: &Instance,
+    options: Options,
+    start: Instant,
+    incumbent: Option<&State>,
     mut solve_lp: F,
 ) -> Result<SearchReport>
 where
@@ -213,6 +296,18 @@ where
         minimize: sign > 0.0,
     };
     let mut upper = f64::INFINITY;
+    if let Some(state) = incumbent {
+        // Validate even at zero budget. A seed is a primal cutoff, never a dual bound.
+        let check_start = Instant::now();
+        let objective = validate_incumbent(instance, state)?;
+        report.stats.validation_seconds += check_start.elapsed().as_secs_f64();
+        upper = sign * objective;
+        report.incumbent = Some(state.clone());
+        report.objective = Some(objective);
+        report.stats.warm_start_accepted = true;
+        report.stats.incumbent_updates = 1;
+        report.stats.first_feasible_seconds = Some(start.elapsed().as_secs_f64());
+    }
     // integral LP leaves may close within objective tolerance, not exact arithmetic.
     // retain their actual bound instead of reporting incumbent == bound artificially.
     let mut closed_lower = f64::INFINITY;
@@ -424,3 +519,7 @@ fn branch_variable(
 #[cfg(test)]
 #[path = "solver_tests/bnb_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "solver_tests/bnb_warm_start_test.rs"]
+mod warm_start_tests;

@@ -413,13 +413,7 @@ impl<'a> LiftedModel<'a> {
         // already accepted ChoiceGroup, so both views share exactly the same owner.
         let mut choice_rejections = HashMap::<ChoiceGroupId, SkipReason>::new();
         for &row_index in &structure.exactly_one_rows {
-            match lift_choice_group(
-                instance,
-                structure,
-                current_bounds,
-                row_index,
-                &memberships,
-            ) {
+            match lift_choice_group(instance, structure, current_bounds, row_index, &memberships) {
                 Ok(group) => {
                     for &id in &group.variable_ids {
                         let previous = view.variable_owner.insert(id, row_index);
@@ -486,11 +480,8 @@ impl<'a> LiftedModel<'a> {
         // Explicitly combine bounds-based JobChoice candidates with row-derived
         // forbidden starts. This is a derived domain view only; JobChoice remains
         // unchanged for compatibility with the existing constructor.
-        view.job_domains = build_job_domains(
-            structure,
-            &view.jobs,
-            &view.forbidden_start_by_variable,
-        );
+        view.job_domains =
+            build_job_domains(structure, &view.jobs, &view.forbidden_start_by_variable);
 
         // Cache sparse original coefficients once for semantic heuristics. This is
         // still a read-only view; activities/violations remain dynamic state.
@@ -630,10 +621,7 @@ impl<'a> LiftedModel<'a> {
 
     /// All at-most-one groups containing this original variable.
     /// The returned IDs are sorted by Structure.rows index.
-    pub fn conflict_group_ids_for_variable(
-        &self,
-        variable_id: u64,
-    ) -> &[ConflictGroupId] {
+    pub fn conflict_group_ids_for_variable(&self, variable_id: u64) -> &[ConflictGroupId] {
         self.variable_conflicts
             .get(&variable_id)
             .map(Vec::as_slice)
@@ -659,7 +647,8 @@ impl<'a> LiftedModel<'a> {
         let mut peers = Vec::new();
         for group in self.conflict_groups_for_variable(variable_id) {
             peers.extend(
-                group.variable_ids
+                group
+                    .variable_ids
                     .iter()
                     .copied()
                     .filter(|&id| id != variable_id),
@@ -713,11 +702,7 @@ impl<'a> LiftedModel<'a> {
     }
 
     /// Structural peers for a bounds-available job/start (possibly row-forbidden).
-    pub fn conflicting_variables_for_candidate(
-        &self,
-        job: i64,
-        time: i64,
-    ) -> Option<Vec<u64>> {
+    pub fn conflicting_variables_for_candidate(&self, job: i64, time: i64) -> Option<Vec<u64>> {
         let variable_id = self.job(job)?.candidate(time)?.variable_id;
         Some(self.conflicting_variables(variable_id))
     }
@@ -734,11 +719,7 @@ impl<'a> LiftedModel<'a> {
     }
 
     /// Forbidden-start annotation for semantic (job, time), if any.
-    pub fn forbidden_start_for_job_time(
-        &self,
-        job: i64,
-        time: i64,
-    ) -> Option<&ForbiddenStart> {
+    pub fn forbidden_start_for_job_time(&self, job: i64, time: i64) -> Option<&ForbiddenStart> {
         let index = *self.forbidden_start_by_job_time.get(&(job, time))?;
         self.forbidden_starts.get(index)
     }
@@ -880,10 +861,13 @@ fn build_candidate_effects(structure: &Structure) -> HashMap<u64, CandidateEffec
         .variable_rows
         .iter()
         .map(|(&variable_id, rows)| {
-            (variable_id, CandidateEffects {
+            (
                 variable_id,
-                row_effects: Vec::with_capacity(rows.len()),
-            })
+                CandidateEffects {
+                    variable_id,
+                    row_effects: Vec::with_capacity(rows.len()),
+                },
+            )
         })
         .collect();
 
@@ -893,7 +877,10 @@ fn build_candidate_effects(structure: &Structure) -> HashMap<u64, CandidateEffec
                 .get_mut(&variable_id)
                 .expect("classified row variables must have incidence entries")
                 .row_effects
-                .push(RowEffect { row_index, coefficient });
+                .push(RowEffect {
+                    row_index,
+                    coefficient,
+                });
         }
     }
     effects
@@ -970,13 +957,20 @@ fn build_resource_slots(
                 resource_ids: vec![region],
                 time,
             },
-            ConstraintKind::DelayedReview { region, review_time } => ResourceSlot {
+            ConstraintKind::DelayedReview {
+                region,
+                review_time,
+            } => ResourceSlot {
                 row_index,
                 kind: ResourceKind::DelayedReview,
                 resource_ids: vec![region],
                 time: review_time,
             },
-            ConstraintKind::ContractorEntry { region, contractor, time } => ResourceSlot {
+            ConstraintKind::ContractorEntry {
+                region,
+                contractor,
+                time,
+            } => ResourceSlot {
                 row_index,
                 kind: ResourceKind::ContractorEntry,
                 resource_ids: vec![region, contractor],
@@ -1069,10 +1063,7 @@ fn build_conflict_groups(
         debug_assert!(variable_ids.windows(2).all(|w| w[0] < w[1]));
 
         for &variable_id in &variable_ids {
-            by_variable
-                .entry(variable_id)
-                .or_default()
-                .push(row_index);
+            by_variable.entry(variable_id).or_default().push(row_index);
         }
 
         let previous = groups.insert(
@@ -1203,7 +1194,12 @@ fn lift_choice_group(
             return Err(SkipReason::NonBinaryVariable);
         }
 
-        let (zero, one) = binary_domain(variable.bound().lower(), variable.bound().upper(), id, current_bounds)?;
+        let (zero, one) = binary_domain(
+            variable.bound().lower(),
+            variable.bound().upper(),
+            id,
+            current_bounds,
+        )?;
         if one {
             available_variable_ids.push(id);
             if !zero && forced_id.replace(id).is_some() {
@@ -1316,7 +1312,6 @@ fn binary_domain(
 
     Ok((zero, one))
 }
-
 
 #[cfg(test)]
 #[path = "solver_tests/lifted_test.rs"]

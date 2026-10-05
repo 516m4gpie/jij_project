@@ -98,7 +98,7 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
         })
     );
 
-    // heuristic representation summary needed to work with higher level objects like "job start times" instead of just a lot of binary vars 
+    // heuristic representation summary needed to work with higher level objects like "job start times" instead of just a lot of binary vars
     let lifted = crate::lifted::LiftedModel::build(instance, &structure, None);
     eprintln!(
         "Lifted: {}",
@@ -138,49 +138,71 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
             None
         }
     };
+
+    // Keep the pre-repair diagnostics above; the repair result has its own
+    // objective/feasibility fields because the construction may have changed.
+    let heuristic = match constructed {
+        Some(candidate) if candidate.feasible_incumbent().is_some() => {
+            eprintln!(
+                "Repair: {}",
+                json!({"termination": "already_feasible", "moves_applied": 0})
+            );
+            Some((candidate.state.into_assignment(), "construction"))
+        }
+        Some(candidate) => {
+            let repair_start = Instant::now();
+            let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
+            match crate::semantic_repair::repair_with_time_limit(
+                instance,
+                &lifted,
+                candidate,
+                crate::semantic_repair::RepairConfig::default(),
+                remaining,
+            ) {
+                Ok(repaired) => {
+                    let mut diagnostics = repaired.diagnostics.to_json();
+                    diagnostics["elapsed_seconds"] = json!(repair_start.elapsed().as_secs_f64());
+                    eprintln!("Repair: {}", diagnostics);
+                    if repaired.feasible_incumbent().is_some() {
+                        Some((repaired.state.into_assignment(), "semantic_repair"))
+                    } else {
+                        None
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Repair: {}",
+                        json!({"termination": "unavailable", "reason": error.to_string()})
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     // time used for classification and support infrastructure is counted against the overall time
     let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
-    let report = crate::bnb::solve_with_report(instance, remaining, seed)?;
+    // Only original-model-validated feasible candidates become B&B incumbents.
+    // None uses plain B&B; the search itself retains or improves any supplied seed.
+    let initial_incumbent = heuristic.as_ref().map(|(state, _)| state);
+    let report =
+        crate::bnb::solve_with_report_and_incumbent(instance, remaining, seed, initial_incumbent)?;
     eprintln!("Search: {}", report.to_json());
-    // report diagnostics for terminated problems
-    // Outer result selection only: no B&B warm start, pruning or node changes.
-    // The constructor's assignment is eligible only after original-model checking.
-    let feasible_construction = constructed
-        .as_ref()
-        .filter(|c| c.feasible_incumbent().is_some());
-    let use_construction = feasible_construction.is_some_and(|c| {
-        report.incumbent.is_none()
-            || report.objective.is_some_and(|objective| {
-                if instance.sense() == Sense::Minimize {
-                    c.diagnostics.objective < objective
-                } else {
-                    c.diagnostics.objective > objective
-                }
-            })
-    });
-    let (state, objective, source) = if use_construction {
-        let candidate = constructed.expect("a validated construction was selected");
-        (
-            candidate.state.into_assignment(),
-            Some(candidate.diagnostics.objective),
-            "construction",
-        )
+    // This label describes provenance only; B&B is the sole result owner.
+    let source = if report.stats.warm_start_accepted && report.stats.incumbent_updates == 1 {
+        heuristic.as_ref().map_or("bnb", |(_, source)| *source)
     } else {
-        let state = report.incumbent.context(format!(
-            "No feasible solution found (termination: {})",
-            report.termination.as_str()
-        ))?;
-        (state, report.objective, "bnb")
+        "bnb"
     };
-    // Search above describes B&B alone; this line describes the returned result.
+    let state = report.incumbent.context(format!(
+        "No feasible solution found (termination: {})",
+        report.termination.as_str()
+    ))?;
     eprintln!(
         "Result: {}",
-        json!({"source": source, "objective": objective, "feasible": true})
+        json!({"source": source, "objective": report.objective, "feasible": true})
     );
-    // Move the incumbent's assignment map into the starter's output variable.
-    let values = state.entries;
-    // let _ = (time_limit, seed); // Remove this line when your algorithm uses these inputs.
     // ===== YOUR ALGORITHM ENDS HERE =====
 
-    Ok(State::from(values)) // The runner evaluates feasibility; do not set it yourself.
+    Ok(state) // The runner evaluates feasibility; do not set it yourself.
 }
