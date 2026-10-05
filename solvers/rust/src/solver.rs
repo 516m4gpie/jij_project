@@ -2,7 +2,7 @@
 //! Loading, printing, validation and saving are provided outside this file.
 use crate::classify::{self, ConstraintTag, Evidence};
 use anyhow::{Context, Result, ensure};
-use ommx::{Instance, v1::State};
+use ommx::{Instance, Sense, v1::State};
 use std::time::Instant;
 // for using json! macro to create constraint classification reports
 use serde_json::json;
@@ -98,15 +98,86 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
         })
     );
 
+    // heuristic representation summary needed to work with higher level objects like "job start times" instead of just a lot of binary vars 
+    let lifted = crate::lifted::LiftedModel::build(instance, &structure, None);
+    eprintln!(
+        "Lifted: {}",
+        json!({
+            "jobs": lifted.jobs().len(),
+            "choice_groups": lifted.choice_groups().len(),
+            "bounds_candidates": lifted.job_domains().values().map(|d| d.bounds_available.len()).sum::<usize>(),
+            "effective_candidates": lifted.job_domains().values().map(|d| d.effective_available.len()).sum::<usize>(),
+            "forced_jobs": lifted.job_domains().values().filter(|d| d.forced_candidate().is_some()).count(),
+            "empty_job_domains": lifted.empty_job_domains().count(),
+            "forbidden_starts": lifted.forbidden_starts().len(),
+            "conflict_groups": lifted.conflict_groups().len(),
+            "capacity_views": lifted.capacity_views().len(),
+            "resource_slots": lifted.resource_slots().len(),
+            "cumulative_resources": lifted.cumulative_resources().len(),
+            "cumulative_checkpoints": lifted.cumulative_checkpoints().len(),
+            "skipped_groups": lifted.skipped_groups().len(),
+            "unlifted_variables": lifted.unlifted_variables().len(),
+        })
+    );
+
+    // A single deterministic pass. Keep failures diagnostic so unsupported
+    // heuristic cases do not disable the existing exact solver.
+    let construction_start = Instant::now();
+    let constructed = match crate::constructive::construct(instance, &lifted) {
+        Ok(candidate) => {
+            let mut diagnostics = candidate.diagnostics.to_json();
+            diagnostics["elapsed_seconds"] = json!(construction_start.elapsed().as_secs_f64());
+            eprintln!("Construction: {}", diagnostics);
+            Some(candidate)
+        }
+        Err(error) => {
+            eprintln!(
+                "Construction: {}",
+                json!({"status": "unavailable", "reason": error.to_string()})
+            );
+            None
+        }
+    };
+    // time used for classification and support infrastructure is counted against the overall time
     let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
     let report = crate::bnb::solve_with_report(instance, remaining, seed)?;
     eprintln!("Search: {}", report.to_json());
     // report diagnostics for terminated problems
-    let state = report.incumbent.context(format!(
-        "No feasible solution found (termination: {})",
-        report.termination.as_str()
-    ))?;
-
+    // Outer result selection only: no B&B warm start, pruning or node changes.
+    // The constructor's assignment is eligible only after original-model checking.
+    let feasible_construction = constructed
+        .as_ref()
+        .filter(|c| c.feasible_incumbent().is_some());
+    let use_construction = feasible_construction.is_some_and(|c| {
+        report.incumbent.is_none()
+            || report.objective.is_some_and(|objective| {
+                if instance.sense() == Sense::Minimize {
+                    c.diagnostics.objective < objective
+                } else {
+                    c.diagnostics.objective > objective
+                }
+            })
+    });
+    let (state, objective, source) = if use_construction {
+        let candidate = constructed.expect("a validated construction was selected");
+        (
+            candidate.state.into_assignment(),
+            Some(candidate.diagnostics.objective),
+            "construction",
+        )
+    } else {
+        let state = report.incumbent.context(format!(
+            "No feasible solution found (termination: {})",
+            report.termination.as_str()
+        ))?;
+        (state, report.objective, "bnb")
+    };
+    // Search above describes B&B alone; this line describes the returned result.
+    eprintln!(
+        "Result: {}",
+        json!({"source": source, "objective": objective, "feasible": true})
+    );
+    // Move the incumbent's assignment map into the starter's output variable.
     let values = state.entries;
     // let _ = (time_limit, seed); // Remove this line when your algorithm uses these inputs.
     // ===== YOUR ALGORITHM ENDS HERE =====
