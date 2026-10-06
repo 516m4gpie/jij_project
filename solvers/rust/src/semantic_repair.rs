@@ -35,7 +35,7 @@ pub struct RepairConfig {
 
 impl Default for RepairConfig {
     fn default() -> Self {
-        Self { max_moves: 100 }
+        Self { max_moves: 500 }
     }
 }
 
