@@ -3,9 +3,10 @@
 //! JobDomain supplies availability, ChoiceGroup supplies ownership, and borrowed
 //! CandidateEffects supply sparse algebra. Overlapping resource views share one
 //! activity/penalty per canonical row. No repair, randomness or dynamic ordering.
+
 use crate::{
     bnb::FEASIBILITY_TOL,
-    classify::{ClassifiedRow, Structure},
+    classify::Structure,
     lifted::{
         CandidateEffects, ChoiceGroup, ConflictGroupId, CumulativeCheckpoint, JobChoice, JobDomain,
         LiftedModel, ResourceSlot, StartCandidate,
@@ -15,6 +16,9 @@ use anyhow::{Context, Result, ensure};
 use ommx::{ATol, Equality, Evaluate, Instance, Kind, Sense, v1::State};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+#[path = "dynamic_constructive.rs"]
+pub mod dynamic;
 
 /// Mutable selections and activities; none of the lifted objects are mutated.
 #[derive(Debug, Clone)]
@@ -293,48 +297,84 @@ fn violation(equality: Equality, rhs: f64, activity: f64) -> f64 {
         Equality::LessThanOrEqualToZero => (activity - rhs).max(0.0),
     }
 }
-fn row_scale(row: &ClassifiedRow) -> f64 {
-    let scale = row
-        .terms
-        .iter()
-        .fold(row.rhs.abs(), |s, &(_, a)| s.max(a.abs()));
-    if scale == 0.0 { 1.0 } else { scale }
-}
+
+#[cfg(test)]
 fn row_rules(lifted: &LiftedModel<'_>) -> Vec<RowRule> {
-    let job_owners: HashSet<_> = lifted
-        .jobs()
-        .values()
-        .map(JobChoice::choice_group_id)
-        .collect();
-    lifted
-        .structure()
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(r, row)| {
-            // Precedence classifies a canonical row ONCE, even if several views exist.
-            // No business names, classifier-tag rediscovery or inferred profiles here.
-            let role = if job_owners.contains(&r) {
-                RowRole::Assignment
-            } else if lifted.conflict_group(r).is_some() {
-                RowRole::Conflict
-            } else if lifted.cumulative_checkpoint(r).is_some() {
-                RowRole::Cumulative
-            } else if lifted.resource_slot(r).is_some() {
-                RowRole::Resource
-            } else if lifted.capacity_view(r).is_some() {
-                RowRole::Capacity
-            } else {
-                RowRole::Generic
-            };
-            RowRule {
-                role,
-                rhs: row.rhs,
-                equality: row.equality,
-                scale: row_scale(row),
+    row_rules_with_check(lifted, &mut || Ok(())).expect("unlimited row preparation")
+}
+
+fn row_rules_with_check(
+    lifted: &LiftedModel<'_>, check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<RowRule>> {
+    let mut job_owners = HashSet::new();
+    for job in lifted.jobs().values() {
+        check()?;
+        job_owners.insert(job.choice_group_id());
+    }
+    let mut rules = Vec::with_capacity(lifted.structure().rows.len());
+    for (r, row) in lifted.structure().rows.iter().enumerate() {
+        check()?;
+        let role = if job_owners.contains(&r) {
+            RowRole::Assignment
+        } else if lifted.conflict_group(r).is_some() {
+            RowRole::Conflict
+        } else if lifted.cumulative_checkpoint(r).is_some() {
+            RowRole::Cumulative
+        } else if lifted.resource_slot(r).is_some() {
+            RowRole::Resource
+        } else if lifted.capacity_view(r).is_some() {
+            RowRole::Capacity
+        } else {
+            RowRole::Generic
+        };
+        let mut scale = row.rhs.abs();
+        for &(_, a) in &row.terms {
+            check()?;
+            scale = scale.max(a.abs());
+        }
+        rules.push(RowRule {
+            role, rhs: row.rhs, equality: row.equality,
+            scale: if scale == 0.0 { 1.0 } else { scale },
+        });
+    }
+    Ok(rules)
+}
+
+/// In-place heapsort with cancellable comparisons/swaps. Cancellation leaves a
+/// permutation, which callers must discard; no giant uninterrupted row sort.
+fn sort_with_check<T>(
+    values: &mut [T], compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    fn sift<T>(
+        values: &mut [T], mut root: usize, end: usize,
+        compare: &impl Fn(&T, &T) -> std::cmp::Ordering,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        // Only internal nodes have children; this form also avoids 2*root overflow.
+        while root < end / 2 {
+            check()?;
+            let mut child = root * 2 + 1;
+            if child + 1 < end && compare(&values[child], &values[child + 1]).is_lt() {
+                child += 1;
             }
-        })
-        .collect()
+            if !compare(&values[root], &values[child]).is_lt() { break; }
+            values.swap(root, child);
+            root = child;
+        }
+        Ok(())
+    }
+    let length = values.len();
+    for root in (0..length / 2).rev() {
+        check()?;
+        sift(values, root, length, &compare, check)?;
+    }
+    for end in (1..values.len()).rev() {
+        check()?;
+        values.swap(0, end);
+        sift(values, 0, end, &compare, check)?;
+    }
+    check()
 }
 
 #[derive(Debug)]
@@ -354,14 +394,23 @@ struct PreparedJob<'a> {
     affected_constraints: usize,
 }
 
+#[cfg(test)]
 fn prepare_jobs<'a>(
     lifted: &'a LiftedModel<'_>,
     costs: &HashMap<u64, f64>,
     sign: f64,
     rules: &[RowRule],
 ) -> Result<Vec<PreparedJob<'a>>> {
+    prepare_jobs_with_check(lifted, costs, sign, rules, &mut || Ok(()))
+}
+
+fn prepare_jobs_with_check<'a>(
+    lifted: &'a LiftedModel<'_>, costs: &HashMap<u64, f64>, sign: f64,
+    rules: &[RowRule], check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<PreparedJob<'a>>> {
     let mut jobs = Vec::with_capacity(lifted.jobs().len());
     for choice in lifted.jobs().values() {
+        check()?;
         let owner = lifted
             .choice_group_for_job(choice.job)
             .context("Missing job owner")?;
@@ -375,10 +424,12 @@ fn prepare_jobs<'a>(
         let mut candidates = Vec::with_capacity(domain.effective_available.len());
         let mut affected = BTreeSet::new();
         for &start in &domain.effective_available {
+            check()?;
             let effects = lifted
                 .candidate_effects(start.variable_id)
                 .context("Missing candidate effects")?;
             for effect in &effects.row_effects {
+                check()?;
                 if rules[effect.row_index].role != RowRole::Assignment {
                     affected.insert(effect.row_index);
                 }
@@ -391,18 +442,23 @@ fn prepare_jobs<'a>(
             });
         }
         // Same per-job regret as v1, avoiding overflow in max_cost-min_cost.
-        let cost_scale = candidates.iter().fold(0.0_f64, |s, c| s.max(c.cost.abs()));
+        let mut cost_scale = 0.0_f64;
+        for c in &candidates {
+            check()?;
+            cost_scale = cost_scale.max(c.cost.abs());
+        }
         if cost_scale > 0.0 {
-            let low = candidates
-                .iter()
-                .map(|c| sign * (c.cost / cost_scale))
-                .fold(f64::INFINITY, f64::min);
-            let high = candidates
-                .iter()
-                .map(|c| sign * (c.cost / cost_scale))
-                .fold(f64::NEG_INFINITY, f64::max);
+            let mut low = f64::INFINITY;
+            let mut high = f64::NEG_INFINITY;
+            for c in &candidates {
+                check()?;
+                let normalized = sign * (c.cost / cost_scale);
+                low = low.min(normalized);
+                high = high.max(normalized);
+            }
             if high > low {
                 for c in &mut candidates {
+                    check()?;
                     c.regret = (sign * (c.cost / cost_scale) - low) / (high - low);
                 }
             }
@@ -415,13 +471,13 @@ fn prepare_jobs<'a>(
             affected_constraints: affected.len(),
         });
     }
-    jobs.sort_by(|a, b| {
+    sort_with_check(&mut jobs, |a, b| {
         a.candidates
             .len()
             .cmp(&b.candidates.len())
             .then_with(|| b.affected_constraints.cmp(&a.affected_constraints))
             .then_with(|| a.choice.job.cmp(&b.choice.job))
-    });
+    }, check)?;
     Ok(jobs)
 }
 
@@ -632,33 +688,7 @@ impl ConstructedCandidate {
 /// Non-job binaries retain deterministic defaults. Original OMMX evaluation is
 /// the final feasibility gate; semantic views never certify a whole solution.
 pub fn construct(instance: &Instance, lifted: &LiftedModel<'_>) -> Result<ConstructedCandidate> {
-    ensure!(
-        instance.objective().as_linear().is_some(),
-        "Construction requires a linear objective"
-    );
-    ensure!(
-        instance.removed_constraints().is_empty(),
-        "Construction requires an untransformed model"
-    );
-    let rules = row_rules(lifted);
-    let mut costs = HashMap::<u64, f64>::new();
-    for (id, c) in instance.objective().linear_terms() {
-        ensure!(
-            c.into_inner().is_finite(),
-            "Non-finite objective coefficient"
-        );
-        *costs.entry(id.into_inner()).or_default() += c.into_inner();
-    }
-    ensure!(
-        costs.values().all(|c| c.is_finite()),
-        "Objective coefficient accumulation overflow"
-    );
-    let sign = if instance.sense() == Sense::Minimize {
-        1.0
-    } else {
-        -1.0
-    };
-    let jobs = prepare_jobs(lifted, &costs, sign, &rules)?;
+    let (rules, jobs, mut state) = prepare_construction(instance, lifted)?;
     let effective_owner_jobs: HashMap<_, _> = jobs
         .iter()
         .flat_map(|j| {
@@ -668,49 +698,6 @@ pub fn construct(instance: &Instance, lifted: &LiftedModel<'_>) -> Result<Constr
                 .map(move |c| (c.variable_id, j.choice.job))
         })
         .collect();
-    let mut state = HeuristicState {
-        selected: lifted.jobs().keys().map(|&j| (j, None)).collect(),
-        values: State::from(HashMap::<u64, f64>::new()),
-        objective: instance.objective().constant_term(),
-        activities: vec![0.0; rules.len()],
-    };
-    for (id, variable) in instance.decision_variables() {
-        let id = id.into_inner();
-        ensure!(
-            variable.kind() == Kind::Binary && variable.substituted_value().is_none(),
-            "Construction supports unsubstituted binary variables only"
-        );
-        let (lo, hi) = (variable.bound().lower(), variable.bound().upper());
-        let zero = lo <= 0.0 && 0.0 <= hi;
-        let one = lo <= 1.0 && 1.0 <= hi;
-        ensure!(zero || one, "Variable {id} has an empty binary domain");
-        let scheduled = lifted
-            .variable_owner(id)
-            .is_some_and(|r| rules[r].role == RowRole::Assignment);
-        // Group ownership, including excluded options, comes from ChoiceGroup.
-        // A forced-one job still starts unset and is selected exactly once below.
-        let value = if scheduled || lifted.is_forbidden_start(id) || zero {
-            0.0
-        } else {
-            1.0
-        };
-        state.values.entries.insert(id, value);
-        state.objective += costs.get(&id).copied().unwrap_or(0.0) * value;
-        if value != 0.0 {
-            // Even unlifted baseline contributions use the shared effect cache.
-            let effects = lifted
-                .candidate_effects(id)
-                .context("Missing baseline effects")?;
-            for effect in &effects.row_effects {
-                state.activities[effect.row_index] += effect.coefficient * value;
-            }
-        }
-    }
-    ensure!(
-        state.objective.is_finite() && state.activities.iter().all(|a| a.is_finite()),
-        "Initial activity/objective overflow"
-    );
-
     let mut candidates_scored = 0;
     for job in &jobs {
         // The optional conflict-loss value is computed lazily, only on score ties.
@@ -755,6 +742,113 @@ pub fn construct(instance: &Instance, lifted: &LiftedModel<'_>) -> Result<Constr
         }
     }
 
+    let order = jobs.iter().map(|j| j.choice.job).collect();
+    finish_construction(instance, lifted, &jobs, &rules, state, candidates_scored, order)
+}
+
+fn prepare_construction<'a>(
+    instance: &Instance,
+    lifted: &'a LiftedModel<'_>,
+) -> Result<(Vec<RowRule>, Vec<PreparedJob<'a>>, HeuristicState)> {
+    prepare_construction_with_check(instance, lifted, &mut || Ok(()))
+}
+
+fn prepare_construction_with_check<'a>(
+    instance: &Instance, lifted: &'a LiftedModel<'_>,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<(Vec<RowRule>, Vec<PreparedJob<'a>>, HeuristicState)> {
+    check()?;
+    ensure!(
+        instance.objective().as_linear().is_some(),
+        "Construction requires a linear objective"
+    );
+    ensure!(
+        instance.removed_constraints().is_empty(),
+        "Construction requires an untransformed model"
+    );
+    let rules = row_rules_with_check(lifted, check)?;
+    let mut costs = HashMap::<u64, f64>::new();
+    for (id, c) in instance.objective().linear_terms() {
+        check()?;
+        ensure!(
+            c.into_inner().is_finite(),
+            "Non-finite objective coefficient"
+        );
+        *costs.entry(id.into_inner()).or_default() += c.into_inner();
+    }
+    for cost in costs.values() {
+        check()?;
+        ensure!(cost.is_finite(), "Objective coefficient accumulation overflow");
+    }
+    let sign = if instance.sense() == Sense::Minimize {
+        1.0
+    } else {
+        -1.0
+    };
+    let jobs = prepare_jobs_with_check(lifted, &costs, sign, &rules, check)?;
+    let mut selected = BTreeMap::new();
+    for &j in lifted.jobs().keys() {
+        check()?;
+        selected.insert(j, None);
+    }
+    let mut state = HeuristicState {
+        selected,
+        values: State::from(HashMap::<u64, f64>::new()),
+        objective: instance.objective().constant_term(),
+        activities: vec![0.0; rules.len()],
+    };
+    for (id, variable) in instance.decision_variables() {
+        check()?;
+        let id = id.into_inner();
+        ensure!(
+            variable.kind() == Kind::Binary && variable.substituted_value().is_none(),
+            "Construction supports unsubstituted binary variables only"
+        );
+        let (lo, hi) = (variable.bound().lower(), variable.bound().upper());
+        let zero = lo <= 0.0 && 0.0 <= hi;
+        let one = lo <= 1.0 && 1.0 <= hi;
+        ensure!(zero || one, "Variable {id} has an empty binary domain");
+        let scheduled = lifted
+            .variable_owner(id)
+            .is_some_and(|r| rules[r].role == RowRole::Assignment);
+        // Group ownership, including excluded options, comes from ChoiceGroup.
+        // A forced-one job still starts unset and is selected exactly once below.
+        let value = if scheduled || lifted.is_forbidden_start(id) || zero {
+            0.0
+        } else {
+            1.0
+        };
+        state.values.entries.insert(id, value);
+        state.objective += costs.get(&id).copied().unwrap_or(0.0) * value;
+        if value != 0.0 {
+            // Even unlifted baseline contributions use the shared effect cache.
+            let effects = lifted
+                .candidate_effects(id)
+                .context("Missing baseline effects")?;
+            for effect in &effects.row_effects {
+                check()?;
+                state.activities[effect.row_index] += effect.coefficient * value;
+            }
+        }
+    }
+    ensure!(state.objective.is_finite(), "Initial objective overflow");
+    for activity in &state.activities {
+        check()?;
+        ensure!(activity.is_finite(), "Initial activity overflow");
+    }
+
+    Ok((rules, jobs, state))
+}
+
+fn finish_construction(
+    instance: &Instance,
+    lifted: &LiftedModel<'_>,
+    jobs: &[PreparedJob<'_>],
+    rules: &[RowRule],
+    state: HeuristicState,
+    candidates_scored: usize,
+    job_order: Vec<i64>,
+) -> Result<ConstructedCandidate> {
     let unassigned_jobs: Vec<_> = state
         .selected
         .iter()
@@ -797,7 +891,7 @@ pub fn construct(instance: &Instance, lifted: &LiftedModel<'_>) -> Result<Constr
         jobs_total: jobs.len(),
         jobs_assigned: jobs.len() - unassigned_jobs.len(),
         unassigned_jobs,
-        job_order: jobs.iter().map(|j| j.choice.job).collect(),
+        job_order,
         candidates_scored,
         fixed_zero_candidates_excluded: jobs
             .iter()

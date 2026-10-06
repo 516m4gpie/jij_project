@@ -120,24 +120,38 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
         })
     );
 
-    // A single deterministic pass. Keep failures diagnostic so unsupported
-    // heuristic cases do not disable the existing exact solver.
-    let construction_start = Instant::now();
-    let constructed = match crate::constructive::construct(instance, &lifted) {
-        Ok(candidate) => {
-            let mut diagnostics = candidate.diagnostics.to_json();
-            diagnostics["elapsed_seconds"] = json!(construction_start.elapsed().as_secs_f64());
-            eprintln!("Construction: {}", diagnostics);
-            Some(candidate)
-        }
-        Err(error) => {
-            eprintln!(
-                "Construction: {}",
-                json!({"status": "unavailable", "reason": error.to_string()})
-            );
-            None
-        }
-    };
+// Live-domain construction; keep failures diagnostic so unsupported
+// heuristic cases do not disable the existing exact solver.
+let construction_start = Instant::now();
+let construction_remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
+let construction_seconds = (construction_remaining * 0.10).min(5.0);
+let constructed = match crate::constructive::dynamic::construct_with_time_limit(
+    instance,
+    &lifted,
+    crate::constructive::dynamic::DynamicConfig::default(),
+    construction_seconds,
+) {
+    Ok(result) => {
+        eprintln!("DynamicConstruction: {}", result.diagnostics.to_json());
+        let candidate = result.candidate;
+        let mut diagnostics = candidate.diagnostics.to_json();
+        diagnostics["elapsed_seconds"] = json!(construction_start.elapsed().as_secs_f64());
+        eprintln!("Construction: {}", diagnostics);
+        Some(candidate)
+    }
+    Err(error) => {
+        eprintln!(
+            "Construction: {}",
+            json!({
+                "status": "unavailable",
+                "reason": error.to_string(),
+                "elapsed_seconds": construction_start.elapsed().as_secs_f64()
+            })
+        );
+        None
+    }
+};
+
 
     // Keep the pre-repair diagnostics above; the repair result has its own
     // objective/feasibility fields because the construction may have changed.
@@ -149,6 +163,17 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
                 json!({"termination": "already_feasible", "moves_applied": 0})
             );
             Some((candidate.state.into_assignment(), "construction"))
+        }
+        Some(candidate) if !candidate.diagnostics.complete => {
+            // A total construction cutoff can leave jobs unassigned. Neither
+            // semantic repair nor a centered complete-schedule neighborhood
+            // should consume their budgets on this unfinished construction.
+            eprintln!("Repair: {}", json!({
+                "termination": "skipped_incomplete_construction",
+                "jobs_assigned": candidate.diagnostics.jobs_assigned,
+                "jobs_total": candidate.diagnostics.jobs_total
+            }));
+            None
         }
         Some(candidate) => {
             //we want to preserve candidate if repair fails, so we can do reopt on it
