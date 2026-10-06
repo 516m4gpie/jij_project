@@ -171,7 +171,8 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
                         Some((repaired.state.into_assignment(), "semantic_repair"))
                     } else {
                         // This is deliberately infeasible. It is NOT a B&B incumbent.
-                        // Restricted reoptimization will use it only as the exterior.
+                        // Restricted reoptimization uses it as the fixed exterior
+                        // and the center of its bounded-change neighborhood.
                         reopt_seed = Some(repaired.state.into_assignment());
                         None
                     }
@@ -190,57 +191,64 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
         None => None,
     };
 
-if heuristic.is_none() {
-    if let Some(exterior) = reopt_seed.as_ref() {
-        let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
+    if heuristic.is_none() {
+        if let Some(center) = reopt_seed.as_ref() {
+            let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
 
-        // Spend only part of the remaining budget here.
-        // The unrestricted global B&B still gets the rest.
-        let reopt_seconds = (remaining * 0.40).min(45.0);
+            // Spend only part of the remaining budget here.
+            // The unrestricted global B&B still gets the rest.
+            let reopt_seconds = (remaining * 0.50).min(60.0);
 
-        if reopt_seconds > 0.0 {
-            let reopt_config = crate::restricted_reopt::RestrictedReoptConfig {
-                time_limit: reopt_seconds,
-                initial_attempt_seconds: 1.0,
-                max_attempt_seconds: 40.0,
-                ..crate::restricted_reopt::RestrictedReoptConfig::default()
-            };
+            if reopt_seconds > 0.0 {
+                let reopt_config = crate::restricted_reopt::RestrictedReoptConfig {
+                    time_limit: reopt_seconds,
+                    // Candidate width and the number of moved jobs are independent.
+                    // Each width stage shares its time across K = 2, 4, 8, 16, 32.
+                    initial_max_changes: 2,
+                    max_changes: 32,
+                    max_radius_attempts: 5,
+                    initial_attempt_seconds: 2.0,
+                    max_attempt_seconds: 52.0,
+                    ..crate::restricted_reopt::RestrictedReoptConfig::default()
+                };
 
-            match crate::restricted_reopt::reoptimize_assignment(
-                instance,
-                &lifted,
-                exterior,
-                reopt_config,
-                seed,
-            ) {
-                Ok(result) => {
-                    eprintln!(
-                        "RestrictedReopt: {}",
-                        result.diagnostics.to_json()
-                    );
+                match crate::restricted_reopt::reoptimize_assignment(
+                    instance,
+                    &lifted,
+                    center,
+                    reopt_config,
+                    seed,
+                ) {
+                    Ok(result) => {
+                        eprintln!(
+                            "RestrictedReopt: {}",
+                            result.diagnostics.to_json()
+                        );
 
-                    if let Some(state) = result.incumbent {
-                        heuristic = Some((state, "restricted_reopt"));
+                        if let Some(state) = result.incumbent {
+                            heuristic = Some((state, "restricted_reopt"));
+                        }
                     }
-                }
 
-                Err(error) => {
-                    eprintln!(
-                        "RestrictedReopt: {}",
-                        json!({
-                            "termination": "unavailable",
-                            "reason": error.to_string()
-                        })
-                    );
+                    Err(error) => {
+                        eprintln!(
+                            "RestrictedReopt: {}",
+                            json!({
+                                "termination": "unavailable",
+                                "reason": error.to_string()
+                            })
+                        );
+                    }
                 }
             }
         }
     }
-}
     // time used for classification and support infrastructure is counted against the overall time
     let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
     // Only original-model-validated feasible candidates become B&B incumbents.
     // None uses plain B&B; the search itself retains or improves any supplied seed.
+    // This is a fresh unrestricted search: no local fixings, radius row, frontier,
+    // or restricted bound survives the reoptimization stage.
     let initial_incumbent = heuristic.as_ref().map(|(state, _)| state);
     let report =
         crate::bnb::solve_with_report_and_incumbent(instance, remaining, seed, initial_incumbent)?;

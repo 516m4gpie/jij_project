@@ -1,10 +1,10 @@
 // defines several supporting enums and structs for configs, stats, reporting, termination status, node structure.
-// then it's just a regular dfs bnb (search function)
-use crate::lp::{Bounds, LpRelaxation, LpResult, LpStatus};
+// Plain optimization uses DFS; centered restricted feasibility uses a priority queue.
+use crate::lp::{Bounds, LocalRow, LpRelaxation, LpResult, LpStatus};
 use anyhow::{Result, ensure};
 use ommx::{ATol, Evaluate, Instance, Kind, Sense, VariableID, v1::State};
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Instant};
+use std::{cmp::Ordering, collections::{BinaryHeap, HashMap, HashSet}, time::Instant};
 
 pub const INTEGRAL_TOL: f64 = 1e-7;
 pub const FEASIBILITY_TOL: f64 = 1e-6;
@@ -47,6 +47,112 @@ pub enum SearchGoal { Optimize, FirstFeasible }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchScope { OriginalModel, RootRestricted }
 
+/// One KEEP literal per disjoint decision block. For an exactly-one block this
+/// is (repaired_start_id, 1); for a standalone binary it is (id, repaired_value).
+/// The caller must derive these from validated, disjoint lifted domains.
+/// A malformed one-hot seed (zero/multiple selected options) contributes one
+/// unavoidable change instead: every feasible choice differs from that seed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CenteredNeighborhood {
+    pub keep_values: Vec<(u64, u8)>,
+    pub unavoidable_changes: usize,
+    pub max_changes: usize,
+}
+
+impl CenteredNeighborhood {
+    fn validate(&self, instance: &Instance) -> Result<()> {
+        let mut seen = HashSet::new();
+        for &(id, value) in &self.keep_values {
+            ensure!(value <= 1, "KEEP value must be binary");
+            ensure!(seen.insert(id), "Duplicate KEEP variable {id}");
+            ensure!(instance.decision_variables().contains_key(&VariableID::from(id)),
+                "Unknown KEEP variable {id}");
+        }
+        Ok(())
+    }
+
+    fn radius_row(&self) -> LocalRow {
+        // unavoidable + sum_{seed=1}(1-x) + sum_{seed=0}x <= K.
+        let ones = self.keep_values.iter().filter(|(_, v)| *v == 1).count();
+        LocalRow {
+            terms: self.keep_values.iter().map(|&(id, value)|
+                (id, if value == 1 { -1.0 } else { 1.0 })).collect(),
+            upper: self.max_changes as f64 - self.unavoidable_changes as f64 - ones as f64,
+        }
+    }
+
+    pub(crate) fn changes(&self, state: &State) -> Result<usize> {
+        let mut changes = self.unavoidable_changes;
+        for &(id, value) in &self.keep_values {
+            let x = state.entries.get(&id)
+                .ok_or_else(|| anyhow::anyhow!("Candidate omitted KEEP variable {id}"))?;
+            ensure!(*x == 0.0 || *x == 1.0, "Nonbinary KEEP variable {id}");
+            changes += usize::from(*x != f64::from(value));
+        }
+        Ok(changes)
+    }
+
+    fn domain(instance: &Instance, root: &Bounds, bounds: &Bounds, id: u64) -> (f64, f64) {
+        let variable = &instance.decision_variables()[&VariableID::from(id)];
+        let (lo, hi) = bounds.get(&id).or_else(|| root.get(&id)).copied().unwrap_or((0.0, 1.0));
+        (lo.max(variable.bound().lower()).max(0.0).ceil(),
+         hi.min(variable.bound().upper()).min(1.0).floor())
+    }
+
+    /// A bound on distance, not a guessed distance from a fractional LP point.
+    fn commitments(&self, instance: &Instance, root: &Bounds, bounds: &Bounds) -> (usize, usize) {
+        let mut changed = self.unavoidable_changes;
+        let mut committed = self.unavoidable_changes;
+        for &(id, value) in &self.keep_values {
+            let (lo, hi) = Self::domain(instance, root, bounds, id);
+            let value = f64::from(value);
+            changed += usize::from(value < lo || value > hi);
+            committed += usize::from(lo == hi);
+        }
+        (changed, committed)
+    }
+
+    fn propagate(&self, instance: &Instance, root: &Bounds, bounds: &mut Bounds) -> Option<usize> {
+        let (changed, _) = self.commitments(instance, root, bounds);
+        if changed > self.max_changes { return None; }
+        let mut fixed = 0;
+        if changed == self.max_changes {
+            for &(id, value) in &self.keep_values {
+                let (lo, hi) = Self::domain(instance, root, bounds, id);
+                if lo < hi {
+                    let value = f64::from(value);
+                    bounds.insert(id, (value, value));
+                    fixed += 1;
+                }
+            }
+        }
+        Some(fixed)
+    }
+
+    fn branch(&self, instance: &Instance, root: &Bounds, bounds: &Bounds, values: &HashMap<u64, f64>)
+        -> Option<(u64, f64)>
+    {
+        // Prefer a fractional KEEP literal; if all are integral in this LP but
+        // alternatives remain fractional, commit a still-unfixed KEEP decision.
+        let mut fractional: Option<(u64, f64)> = None;
+        let mut unresolved = None;
+        for &(id, _) in &self.keep_values {
+            let (lo, hi) = Self::domain(instance, root, bounds, id);
+            if lo >= hi { continue; }
+            let value = values[&id];
+            if unresolved.is_none() { unresolved = Some((id, value)); }
+            if (value - value.round()).abs() > INTEGRAL_TOL
+                && fractional.is_none_or(|(old_id, old)| {
+                    (value - 0.5).abs() < (old - 0.5).abs()
+                        || ((value - 0.5).abs() == (old - 0.5).abs() && id < old_id)
+                }) {
+                fractional = Some((id, value));
+            }
+        }
+        fractional.or(unresolved)
+    }
+}
+
 //OPTIONS
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -64,6 +170,9 @@ pub struct Statistics {
     pub branches: u64,
     pub pruned_infeasible: u64,
     pub pruned_bound: u64,
+    pub pruned_radius: u64,
+    pub radius_keep_fixings: u64,
+    pub semantic_branches: u64,
     pub incumbent_updates: u64,
     pub warm_start_accepted: bool,
     pub max_depth: usize,
@@ -81,6 +190,9 @@ pub struct SearchReport {
     pub goal: SearchGoal,
     pub scope: SearchScope,
     pub root_fixed_variables: usize,
+    pub semantic_radius: Option<usize>,
+    pub center_blocks: usize,
+    pub incumbent_changes: Option<usize>,
     pub incumbent: Option<State>,
     pub objective: Option<f64>,
     // lower bound for minimization; upper bound for maximization. None = unavailable.
@@ -104,12 +216,17 @@ impl SearchReport {
             "search_goal": match self.goal { SearchGoal::Optimize => "optimize", SearchGoal::FirstFeasible => "first_feasible" },
             "bound_scope": match self.scope { SearchScope::OriginalModel => "original_model", SearchScope::RootRestricted => "restricted_neighborhood" },
             "root_fixed_variables": self.root_fixed_variables,
+            "semantic_radius": self.semantic_radius, "center_blocks": self.center_blocks,
+            "incumbent_changes": self.incumbent_changes,
+            "node_selection": if self.semantic_radius.is_some() { "changes_then_commitment_then_depth_then_lp" } else { "depth_first" },
             "bound_provenance": if self.goal == SearchGoal::FirstFeasible {
                 "not exported by feasibility search"
             } else { "optimal LP relaxations over the search frontier in bound_scope" },
             "unresolved_nodes": self.unresolved_nodes, "message": self.message,
             "nodes": s.nodes, "lp_solves": s.lp_solves, "branches": s.branches,
             "pruned_infeasible": s.pruned_infeasible, "pruned_bound": s.pruned_bound,
+            "pruned_radius": s.pruned_radius, "radius_keep_fixings": s.radius_keep_fixings,
+            "semantic_branches": s.semantic_branches,
             "incumbent_updates": s.incumbent_updates, "max_depth": s.max_depth,
             "warm_start_accepted": s.warm_start_accepted,
             "peak_open_nodes": s.peak_open_nodes,
@@ -120,18 +237,75 @@ impl SearchReport {
             "integrality_tolerance": INTEGRAL_TOL, "feasibility_tolerance": FEASIBILITY_TOL,
             "objective_absolute_tolerance": OBJECTIVE_ABS_TOL,
             "objective_relative_tolerance": OBJECTIVE_REL_TOL,
-            "custom_propagation": false
+            "custom_propagation": self.semantic_radius.is_some()
         })
     }
 }
 //TREE NODE STRUCTURE
 #[derive(Debug, Clone)]
 struct Node {
-    // every ancestor fixing, never just the most recent branch.
+    // Every ancestor branch/propagation fixing, never just the latest branch.
+    // The immutable exterior is shared by the search, not copied per open node.
     bounds: Bounds,
     // minimize sign*objective, so the search logic is identical for both senses. everything is a min problem
     lower: f64,
     depth: usize,
+}
+
+struct RankedNode {
+    node: Node,
+    changed: usize,
+    committed: usize,
+    sequence: u64,
+}
+impl PartialEq for RankedNode {
+    fn eq(&self, other: &Self) -> bool { self.cmp(other) == Ordering::Equal }
+}
+impl Eq for RankedNode {}
+impl PartialOrd for RankedNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for RankedNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // BinaryHeap pops the largest: fewer changes, more committed decisions,
+        // deeper nodes, then a better inherited LP bound and stable FIFO ties.
+        other.changed.cmp(&self.changed)
+            .then_with(|| self.committed.cmp(&other.committed))
+            .then_with(|| self.node.depth.cmp(&other.node.depth))
+            .then_with(|| other.node.lower.total_cmp(&self.node.lower))
+            .then_with(|| other.sequence.cmp(&self.sequence))
+    }
+}
+
+struct Frontier<'a> {
+    instance: &'a Instance,
+    root_bounds: &'a Bounds,
+    center: Option<&'a CenteredNeighborhood>,
+    stack: Vec<Node>,
+    heap: BinaryHeap<RankedNode>,
+    sequence: u64,
+}
+impl<'a> Frontier<'a> {
+    fn new(instance: &'a Instance, root_bounds: &'a Bounds, center: Option<&'a CenteredNeighborhood>) -> Self {
+        Self { instance, root_bounds, center, stack: Vec::new(), heap: BinaryHeap::new(), sequence: 0 }
+    }
+    fn push(&mut self, node: Node) {
+        if let Some(center) = self.center {
+            let (changed, committed) = center.commitments(self.instance, self.root_bounds, &node.bounds);
+            self.heap.push(RankedNode { node, changed, committed, sequence: self.sequence });
+            self.sequence += 1;
+        } else { self.stack.push(node); }
+    }
+    fn pop(&mut self) -> Option<Node> {
+        if self.center.is_some() { self.heap.pop().map(|entry| entry.node) }
+        else { self.stack.pop() }
+    }
+    fn len(&self) -> usize { self.stack.len() + self.heap.len() }
+    fn is_empty(&self) -> bool { self.len() == 0 }
+    fn lower_bound(&self, initial: f64) -> f64 {
+        self.stack.iter().map(|node| node.lower)
+            .chain(self.heap.iter().map(|entry| entry.node.lower)).fold(initial, f64::min)
+    }
 }
 
 /// Run plain B&B without an initial incumbent or any constructive heuristic.
@@ -190,26 +364,51 @@ pub fn solve_with_options_and_incumbent(
 pub struct RestrictedSearch<'a> {
     instance: &'a Instance,
     lp: Option<LpRelaxation>,
+    lp_center: Option<CenteredNeighborhood>,
 }
 
 impl<'a> RestrictedSearch<'a> {
     pub fn new(instance: &'a Instance) -> Result<Self> {
         validate_input(instance, Options { time_limit: 0.0, node_limit: None, seed: 0 })?;
-        Ok(Self { instance, lp: None })
+        Ok(Self { instance, lp: None, lp_center: None })
     }
 
     pub fn solve(
         &mut self, options: Options, fixings: &Bounds, goal: SearchGoal,
     ) -> Result<SearchReport> {
+        self.solve_internal(options, fixings, goal, None)
+    }
+
+    /// An infeasible center is guidance, never an incumbent or objective cutoff.
+    pub fn solve_centered(
+        &mut self, options: Options, fixings: &Bounds, center: &CenteredNeighborhood,
+    ) -> Result<SearchReport> {
+        self.solve_internal(options, fixings, SearchGoal::FirstFeasible, Some(center))
+    }
+
+    fn solve_internal(
+        &mut self, options: Options, fixings: &Bounds, goal: SearchGoal,
+        center: Option<&CenteredNeighborhood>,
+    ) -> Result<SearchReport> {
         let start = Instant::now();
         ensure!(options.time_limit.is_finite() && options.time_limit >= 0.0,
             "Time limit must be finite and nonnegative");
         validate_root_fixings(self.instance, fixings)?;
+        if let Some(center) = center { center.validate(self.instance)?; }
+        // Rebuild only when the local row changes (including a return to plain
+        // search). No radius row can leak into another neighborhood/global B&B.
+        if self.lp_center.as_ref() != center {
+            self.lp = None;
+            self.lp_center = center.cloned();
+        }
         let instance = self.instance;
         let lp = &mut self.lp;
-        search_with_root_bounds(instance, options, start, None, fixings, goal,
-            SearchScope::RootRestricted, |bounds, remaining| {
-                if lp.is_none() { *lp = Some(LpRelaxation::new(instance)?); }
+        search_with_guidance(instance, options, start, None, fixings, goal,
+            SearchScope::RootRestricted, center, |bounds, remaining| {
+                if lp.is_none() {
+                    let rows: Vec<_> = center.map(CenteredNeighborhood::radius_row).into_iter().collect();
+                    *lp = Some(LpRelaxation::new_with_local_rows(instance, &rows)?);
+                }
                 let remaining = remaining.min(options.time_limit - start.elapsed().as_secs_f64());
                 lp.as_mut().unwrap().solve(bounds, remaining.max(0.0))
             })
@@ -342,6 +541,23 @@ fn search_with_root_bounds<F>(
     root_bounds: &Bounds,
     goal: SearchGoal,
     scope: SearchScope,
+    solve_lp: F,
+) -> Result<SearchReport>
+where
+    F: FnMut(&Bounds, f64) -> Result<LpResult>,
+{
+    search_with_guidance(instance, options, start, incumbent, root_bounds, goal, scope, None, solve_lp)
+}
+
+fn search_with_guidance<F>(
+    instance: &Instance,
+    options: Options,
+    start: Instant,
+    incumbent: Option<&State>,
+    root_bounds: &Bounds,
+    goal: SearchGoal,
+    scope: SearchScope,
+    center: Option<&CenteredNeighborhood>,
     mut solve_lp: F,
 ) -> Result<SearchReport>
 where
@@ -352,13 +568,17 @@ where
     } else {
         -1.0
     };
-    let mut open = vec![Node {
-        bounds: root_bounds.clone(),
+    let mut open = Frontier::new(instance, root_bounds, center);
+    open.push(Node {
+        bounds: Bounds::new(),
         lower: f64::NEG_INFINITY,
         depth: 0,
-    }];
+    });
     let mut report = SearchReport {
         goal, scope, root_fixed_variables: root_bounds.len(),
+        semantic_radius: center.map(|c| c.max_changes),
+        center_blocks: center.map_or(0, |c| c.keep_values.len() + c.unavoidable_changes),
+        incumbent_changes: None,
         incumbent: None,
         objective: None,
         best_bound: None,
@@ -382,6 +602,11 @@ where
         ensure!(root_bounds.iter().all(|(id, (lo, hi))|
             state.entries.get(id).is_some_and(|v| v >= lo && v <= hi)),
             "Incumbent violates root fixings");
+        if let Some(center) = center {
+            let changes = center.changes(state)?;
+            ensure!(changes <= center.max_changes, "Incumbent exceeds semantic radius");
+            report.incumbent_changes = Some(changes);
+        }
         report.stats.validation_seconds += check_start.elapsed().as_secs_f64();
         upper = sign * objective;
         report.incumbent = Some(state.clone());
@@ -414,8 +639,24 @@ where
             report.stats.pruned_bound += 1;
             continue;
         }
-        // extension point: scope-safe propagation goes here, exporting ALL deductions
-        // in node.bounds. B0 deliberately has no custom presolve or classification.
+        if let Some(center) = center {
+            match center.propagate(instance, root_bounds, &mut node.bounds) {
+                Some(fixed) => report.stats.radius_keep_fixings += fixed as u64,
+                None => {
+                    report.stats.pruned_radius += 1;
+                    continue;
+                }
+            }
+        }
+        // The LP interface still receives ALL restrictions on every call. Only
+        // queued nodes are sparse; siblings cannot inherit each other's bounds.
+        // With no root fixings, plain B&B avoids constructing an extra map.
+        let all_bounds = if root_bounds.is_empty() { None } else {
+            let mut combined = root_bounds.clone();
+            combined.extend(node.bounds.iter().map(|(&id, &bound)| (id, bound)));
+            Some(combined)
+        };
+        let lp_bounds = all_bounds.as_ref().unwrap_or(&node.bounds);
         let remaining = options.time_limit - start.elapsed().as_secs_f64();
         if remaining <= 0.0 {
             open.push(node);
@@ -424,7 +665,7 @@ where
         }
         let lp_start = Instant::now();
         report.stats.lp_solves += 1;
-        let result = solve_lp(&node.bounds, remaining);
+        let result = solve_lp(lp_bounds, remaining);
         report.stats.lp_seconds += lp_start.elapsed().as_secs_f64();
         let result = match result {
             Ok(result) => result,
@@ -473,7 +714,7 @@ where
             continue;
         }
         //branching
-        let branch = match branch_variable(instance, &node.bounds, &result.values) {
+        let ordinary_branch = match branch_variable(instance, lp_bounds, &result.values) {
             Ok(branch) => branch,
             Err(error) => {
                 report.termination = Termination::NumericalFailure;
@@ -482,6 +723,12 @@ where
                 break;
             }
         };
+        // Always validate the full LP assignment above. A fully integral point
+        // needs no further semantic branching; validate it directly below.
+        let semantic_branch = if ordinary_branch.is_some() {
+            center.and_then(|c| c.branch(instance, root_bounds, &node.bounds, &result.values))
+        } else { None };
+        let branch = semantic_branch.or(ordinary_branch);
         //making children, fixing bounds to fix vars, etc
         if let Some((id, value)) = branch {
             let mut zero = node.clone();
@@ -490,8 +737,13 @@ where
             let mut one = node;
             one.depth += 1;
             one.bounds.insert(id, (1.0, 1.0));
-            // push the nearest to int child second (bc we pop the last one, so we start the new branch from ones closer to int).
-            if value < 0.5 {
+            let preferred = if semantic_branch.is_some() {
+                report.stats.semantic_branches += 1;
+                center.unwrap().keep_values.iter().find(|(var, _)| *var == id).unwrap().1
+            } else { u8::from(value >= 0.5) };
+            // Plain DFS pops the preferred child last pushed. Centered search
+            // ranks KEEP ahead of CHANGE using its committed-distance bound.
+            if preferred == 0 {
                 open.push(one);
                 open.push(zero);
             } else {
@@ -510,6 +762,17 @@ where
                 .map(|(&id, &x)| (id, x.round()))
                 .collect::<HashMap<_, _>>(),
         );
+        if let Some(center) = center {
+            let changes = center.changes(&state)?;
+            if changes > center.max_changes {
+                // An LP including the radius row cannot legitimately produce
+                // this point. Do not turn a numerical/backend error into proof.
+                report.termination = Termination::NumericalFailure;
+                report.message = Some("Rounded LP solution exceeds semantic radius".into());
+                open.push(node);
+                break;
+            }
+        }
         let check_start = Instant::now();
         let checked = instance.evaluate(&state, ATol::new(FEASIBILITY_TOL)?);
         report.stats.validation_seconds += check_start.elapsed().as_secs_f64();
@@ -532,6 +795,8 @@ where
             upper = normalized;
             report.objective = Some(candidate);
             report.incumbent = Some(state);
+            report.incumbent_changes = center.map(|c| c.changes(report.incumbent.as_ref().unwrap()))
+                .transpose()?;
             report.stats.incumbent_updates += 1;
             report
                 .stats
@@ -565,10 +830,7 @@ where
             Termination::Infeasible
         };
     }
-    let lower = open
-        .iter()
-        .map(|n| n.lower)
-        .fold(closed_lower.min(upper), f64::min);
+    let lower = open.lower_bound(closed_lower.min(upper));
     report.best_bound = (goal == SearchGoal::Optimize && lower.is_finite()).then_some(sign * lower);
     report.relative_gap = report
         .objective

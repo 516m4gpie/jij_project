@@ -2,14 +2,16 @@
 //!
 //! A neighborhood releases WHOLE decision blocks (JobChoice, anonymous
 //! ChoiceGroup, or unowned binary), freezes the exterior, and retains every
-//! original row. Repeated attempts grow the block/variable/node/time budgets
-//! and the radius in the canonical row graph. No OMMX model is rewritten.
+//! original row. Candidate width grows in the canonical row graph; inside each
+//! candidate neighborhood, a separate semantic radius bounds changed blocks.
+//! KEEP/CHANGE branching and centered node priority retain the repaired seed as
+//! the search center. A local LP row enforces the radius; OMMX is not rewritten.
 //!
 //! Row intervals are necessary feasibility checks, never feasibility proofs.
 //! A local infeasibility proof is never exported as a global certificate.
 //! Only a complete, original-model-validated incumbent leaves this module.
 use crate::{
-    bnb::{self, FEASIBILITY_TOL, Options, SearchGoal, SearchReport, Termination},
+    bnb::{self, CenteredNeighborhood, FEASIBILITY_TOL, Options, SearchReport, Termination},
     constructive::HeuristicState,
     lifted::LiftedModel,
     lp::Bounds,
@@ -23,19 +25,26 @@ use std::{collections::{BTreeMap, BTreeSet}, time::Instant};
 pub struct RestrictedReoptConfig {
     /// Covers validation, planning, LP setup, all attempts and final validation.
     pub time_limit: f64,
+    /// Number of candidate-width stages (each can try several change radii).
     pub max_attempts: usize,
+    /// Independent radius ladder, restarted for each candidate neighborhood.
+    pub initial_max_changes: usize,
+    pub max_changes: usize,
+    pub max_radius_attempts: usize,
     pub initial_max_blocks: usize,
     pub max_blocks: usize,
     pub initial_max_free_variables: usize,
     pub max_free_variables: usize,
     pub initial_node_limit: u64,
     pub max_node_limit: u64,
+    /// Total search budget per candidate-width stage, shared by its radii.
     pub initial_attempt_seconds: f64,
     pub max_attempt_seconds: f64,
     /// Attempt zero is canonical; later equal-score choices use seed + attempt.
     pub diversify_ties: bool,
-    /// On the last attempt, admit disconnected blocks if there is space.
-    /// This becomes full release only when ALL movable blocks fit the caps.
+    /// On the last width stage, admit disconnected blocks if there is space.
+    /// All candidates are released only when ALL movable blocks fit the caps;
+    /// the separate semantic radius still applies.
     pub allow_full_release: bool,
 }
 
@@ -43,6 +52,7 @@ impl Default for RestrictedReoptConfig {
     fn default() -> Self {
         Self {
             time_limit: 30.0, max_attempts: 6,
+            initial_max_changes: 2, max_changes: 32, max_radius_attempts: 5,
             initial_max_blocks: 8, max_blocks: 256,
             initial_max_free_variables: 256, max_free_variables: 8192,
             initial_node_limit: 256, max_node_limit: 8192,
@@ -56,6 +66,8 @@ impl RestrictedReoptConfig {
     pub(crate) fn validate(self) -> Result<()> {
         ensure!(self.time_limit.is_finite() && self.time_limit >= 0.0,
             "Re-optimization time limit must be finite and nonnegative");
+        ensure!(self.initial_max_changes > 0 && self.initial_max_changes <= self.max_changes
+            && self.max_radius_attempts > 0, "Invalid semantic radius limits");
         ensure!(self.initial_max_blocks > 0 && self.initial_max_blocks <= self.max_blocks,
             "Invalid re-optimization block caps");
         ensure!(self.initial_max_free_variables > 0
@@ -105,6 +117,11 @@ impl DecisionBlock {
 #[derive(Debug)]
 pub struct AttemptDiagnostics {
     pub attempt: usize,
+    pub neighborhood_attempt: usize,
+    pub radius_attempt: usize,
+    pub max_changes: usize,
+    pub unavoidable_changes: usize,
+    pub actual_changes: Option<usize>,
     pub block_cap: usize,
     pub variable_cap: usize,
     pub node_limit: u64,
@@ -114,11 +131,14 @@ pub struct AttemptDiagnostics {
     pub free_variables: usize,
     pub fixed_variables: usize,
     pub uncovered_constraint_ids: Vec<u64>,
-    /// All movable blocks released, not a license to export this local report.
+    /// All movable blocks are candidates; a binding radius may still restrict them.
     pub full_release: bool,
     pub termination: String,
     pub nodes: u64,
     pub lp_solves: u64,
+    pub semantic_branches: u64,
+    pub pruned_radius: u64,
+    pub radius_keep_fixings: u64,
     pub elapsed_seconds: f64,
     pub message: Option<String>,
 }
@@ -126,6 +146,14 @@ impl AttemptDiagnostics {
     pub fn to_json(&self) -> Value {
         json!({
             "attempt": self.attempt, "block_cap": self.block_cap,
+            "neighborhood_attempt": self.neighborhood_attempt,
+            "radius_attempt": self.radius_attempt, "max_changes": self.max_changes,
+            "unavoidable_changes": self.unavoidable_changes, "actual_changes": self.actual_changes,
+            "distance_unit": "changed_decision_blocks",
+            "radius_binding": self.max_changes < self.blocks.len(),
+            "candidate_blocks": self.blocks.len(),
+            "candidate_jobs": self.blocks.iter().filter(|b| matches!(b, DecisionBlock::Job(_))).count(),
+            "infeasibility_scope": "candidate_neighborhood_and_change_radius",
             "variable_cap": self.variable_cap, "node_limit": self.node_limit,
             "search_seconds": self.search_seconds, "core_blocks": self.core_blocks,
             "blocks": self.blocks.iter().map(|b| b.to_json()).collect::<Vec<_>>(),
@@ -133,6 +161,8 @@ impl AttemptDiagnostics {
             "uncovered_constraint_ids": self.uncovered_constraint_ids,
             "full_release": self.full_release, "termination": self.termination,
             "nodes": self.nodes, "lp_solves": self.lp_solves,
+            "semantic_branches": self.semantic_branches, "pruned_radius": self.pruned_radius,
+            "radius_keep_fixings": self.radius_keep_fixings,
             "elapsed_seconds": self.elapsed_seconds, "message": self.message,
         })
     }
@@ -160,6 +190,8 @@ impl RestrictedReoptDiagnostics {
             "local_nodes": self.attempts.iter().map(|a| a.nodes).sum::<u64>(),
             "local_lp_solves": self.attempts.iter().map(|a| a.lp_solves).sum::<u64>(),
             "bound_scope": "restricted_neighborhood", "global_bound_exported": false,
+            "strategy": "centered_restricted_feasibility",
+            "distance_unit": "changed_decision_blocks",
             "feasibility_tolerance": FEASIBILITY_TOL,
         })
     }
@@ -337,6 +369,52 @@ impl<'a, 'b> Problem<'a, 'b> {
         }
         fixings
     }
+
+    fn center(&self, state: &State, selected: &BTreeSet<usize>, max_changes: usize)
+        -> CenteredNeighborhood
+    {
+        let mut keep_values = Vec::with_capacity(selected.len());
+        let mut unavoidable_changes = 0;
+        for &b in selected {
+            let block = &self.blocks[b];
+            match &block.domain {
+                Domain::OneOf(_) => {
+                    let chosen: Vec<_> = block.variables.iter().copied()
+                        .filter(|id| state.entries[id] == 1.0).collect();
+                    if chosen.len() == 1 {
+                        // A forbidden repaired start still has a KEEP literal;
+                        // root fixings force CHANGE and consume one radius unit.
+                        keep_values.push((chosen[0], 1));
+                    } else {
+                        // No feasible exactly-one choice can equal this block.
+                        unavoidable_changes += 1;
+                    }
+                }
+                Domain::Binary(_) => {
+                    let id = block.variables[0];
+                    keep_values.push((id, u8::from(state.entries[&id] == 1.0)));
+                }
+            }
+        }
+        CenteredNeighborhood { keep_values, unavoidable_changes, max_changes }
+    }
+
+    fn changed_blocks(&self, seed: &State, candidate: &State, selected: &BTreeSet<usize>) -> usize {
+        selected.iter().filter(|&&b| self.blocks[b].variables.iter()
+            .any(|id| seed.entries.get(id) != candidate.entries.get(id))).count()
+    }
+}
+
+fn change_radii(config: RestrictedReoptConfig, blocks: usize) -> Vec<usize> {
+    let cap = config.max_changes.min(blocks);
+    let mut radius = config.initial_max_changes.min(cap);
+    let mut radii = Vec::new();
+    for _ in 0..config.max_radius_attempts {
+        radii.push(radius);
+        if radius == cap { break; }
+        radius = radius.saturating_mul(2).min(cap);
+    }
+    radii
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -477,20 +555,31 @@ pub fn reoptimize_assignment(
     config: RestrictedReoptConfig, seed: u64,
 ) -> Result<RestrictedReoptResult> {
     let mut workspace: Option<bnb::RestrictedSearch<'_>> = None;
-    reoptimize_with_search(instance, lifted, state, config, seed, |mut options, fixings| {
+    reoptimize_with_centered_search(instance, lifted, state, config, seed, |mut options, fixings, center| {
         let setup_start = Instant::now();
         if workspace.is_none() { workspace = Some(bnb::RestrictedSearch::new(instance)?); }
         options.time_limit = (options.time_limit - setup_start.elapsed().as_secs_f64()).max(0.0);
-        workspace.as_mut().unwrap().solve(options, fixings, SearchGoal::FirstFeasible)
+        workspace.as_mut().unwrap().solve_centered(options, fixings, center)
     })
 }
 
-// Search injection keeps policy tests independent from HiGHS and wall-time races.
+// Preserve the existing two-argument injection seam without editing test files.
+// Injected backends still undergo exterior, radius and original-model validation.
+#[cfg(test)]
 fn reoptimize_with_search<F>(
     instance: &Instance, lifted: &LiftedModel<'_>, state: &State,
     config: RestrictedReoptConfig, seed: u64, mut search: F,
 ) -> Result<RestrictedReoptResult>
 where F: FnMut(Options, &Bounds) -> Result<SearchReport> {
+    reoptimize_with_centered_search(instance, lifted, state, config, seed,
+        |options, fixings, _center| search(options, fixings))
+}
+
+fn reoptimize_with_centered_search<F>(
+    instance: &Instance, lifted: &LiftedModel<'_>, state: &State,
+    config: RestrictedReoptConfig, seed: u64, mut search: F,
+) -> Result<RestrictedReoptResult>
+where F: FnMut(Options, &Bounds, &CenteredNeighborhood) -> Result<SearchReport> {
     let start = Instant::now();
     config.validate()?;
     bnb::validate_binary_assignment(instance, state)?;
@@ -523,101 +612,154 @@ where F: FnMut(Options, &Bounds) -> Result<SearchReport> {
     if problem.blocks.is_empty() {
         diagnostics.termination = RestrictedReoptTermination::NoMovableBlocks;
     }
-    let mut proven_infeasible = BTreeSet::<Vec<usize>>::new();
+    // For a fixed candidate set, infeasibility at K also covers smaller K,
+    // but says nothing about larger radii. The repaired center is fixed throughout.
+    let mut proven_infeasible = BTreeMap::<Vec<usize>, usize>::new();
     let mut incumbent = None;
-    for attempt in 0..config.max_attempts {
+    'neighborhoods: for neighborhood_attempt in 0..config.max_attempts {
         if problem.blocks.is_empty() { break; }
         if start.elapsed().as_secs_f64() >= config.time_limit {
             diagnostics.termination = RestrictedReoptTermination::TimeLimit; break;
         }
-        let attempt_start = Instant::now();
-        let plan = plan(&problem, config, attempt, seed, start)?;
+        let planning_start = Instant::now();
+        let plan = plan(&problem, config, neighborhood_attempt, seed, start)?;
         let signature: Vec<_> = plan.selected.iter().copied().collect();
         let full_release = plan.selected.len() == problem.blocks.len();
-        let node_limit = grown_u64(config.initial_node_limit, config.max_node_limit, attempt);
-        let mut detail = AttemptDiagnostics {
-            attempt, block_cap: grown_usize(config.initial_max_blocks, config.max_blocks, attempt),
-            variable_cap: grown_usize(config.initial_max_free_variables, config.max_free_variables, attempt),
-            node_limit, search_seconds: 0.0, core_blocks: plan.core_blocks,
-            blocks: signature.iter().map(|&b| problem.blocks[b].key).collect(),
-            free_variables: plan.free_variables,
-            fixed_variables: instance.decision_variables().len() - plan.free_variables,
-            uncovered_constraint_ids: plan.uncovered, full_release,
-            termination: String::new(), nodes: 0, lp_solves: 0,
-            elapsed_seconds: attempt_start.elapsed().as_secs_f64(), message: None,
-        };
-        if plan.timed_out {
-            detail.termination = "planning_time_limit".into(); diagnostics.attempts.push(detail);
-            diagnostics.termination = RestrictedReoptTermination::TimeLimit; break;
-        }
-        if !detail.uncovered_constraint_ids.is_empty() {
-            detail.termination = "insufficient_row_coverage".into(); diagnostics.attempts.push(detail);
-            diagnostics.termination = RestrictedReoptTermination::NeighborhoodLimit; continue;
-        }
-        if proven_infeasible.contains(&signature) {
-            detail.termination = "duplicate_proven_infeasible".into(); diagnostics.attempts.push(detail);
-            diagnostics.termination = RestrictedReoptTermination::NeighborhoodInfeasible; continue;
-        }
+        let node_limit = grown_u64(config.initial_node_limit, config.max_node_limit, neighborhood_attempt);
         let fixings = problem.fixings(state, &plan.selected);
-        detail.search_seconds = grown_seconds(config, attempt)
+        let radii = change_radii(config, plan.selected.len());
+        let stage_budget = grown_seconds(config, neighborhood_attempt)
             .min((config.time_limit - start.elapsed().as_secs_f64()).max(0.0));
-        if detail.search_seconds <= 0.0 {
-            detail.termination = "time_limit".into(); diagnostics.attempts.push(detail);
-            diagnostics.termination = RestrictedReoptTermination::TimeLimit; break;
-        }
-        let result = search(Options {
-            time_limit: detail.search_seconds, node_limit: Some(node_limit),
-            seed: mix(seed ^ attempt as u64),
-        }, &fixings);
-        let report = match result {
-            Ok(report) => report,
-            Err(error) => {
-                detail.termination = "search_error".into(); detail.message = Some(format!("{error:#}"));
+        let stage_start = Instant::now();
+        for (radius_attempt, &max_changes) in radii.iter().enumerate() {
+            let attempt_start = if radius_attempt == 0 { planning_start } else { Instant::now() };
+            let center = problem.center(state, &plan.selected, max_changes);
+            let mut detail = AttemptDiagnostics {
+                attempt: diagnostics.attempts.len(), neighborhood_attempt, radius_attempt,
+                max_changes, unavoidable_changes: center.unavoidable_changes, actual_changes: None,
+                block_cap: grown_usize(config.initial_max_blocks, config.max_blocks, neighborhood_attempt),
+                variable_cap: grown_usize(config.initial_max_free_variables, config.max_free_variables, neighborhood_attempt),
+                node_limit, search_seconds: 0.0, core_blocks: plan.core_blocks,
+                blocks: signature.iter().map(|&b| problem.blocks[b].key).collect(),
+                free_variables: plan.free_variables,
+                fixed_variables: instance.decision_variables().len() - plan.free_variables,
+                uncovered_constraint_ids: plan.uncovered.clone(), full_release,
+                termination: String::new(), nodes: 0, lp_solves: 0,
+                semantic_branches: 0, pruned_radius: 0, radius_keep_fixings: 0,
+                elapsed_seconds: attempt_start.elapsed().as_secs_f64(), message: None,
+            };
+            if plan.timed_out {
+                detail.termination = "planning_time_limit".into(); diagnostics.attempts.push(detail);
+                diagnostics.termination = RestrictedReoptTermination::TimeLimit; break 'neighborhoods;
+            }
+            if !detail.uncovered_constraint_ids.is_empty() {
+                // Even unrestricted movement inside this candidate set cannot
+                // cover a row interval: widening K cannot help this stage.
+                detail.termination = "insufficient_row_coverage".into(); diagnostics.attempts.push(detail);
+                diagnostics.termination = RestrictedReoptTermination::NeighborhoodLimit; break;
+            }
+            if proven_infeasible.get(&signature).is_some_and(|&proven_radius| max_changes <= proven_radius) {
+                detail.termination = "duplicate_proven_infeasible".into(); diagnostics.attempts.push(detail);
+                diagnostics.termination = RestrictedReoptTermination::NeighborhoodInfeasible; continue;
+            }
+            let remaining =
+                (config.time_limit - start.elapsed().as_secs_f64()).max(0.0);
+            let stage_remaining =
+                (stage_budget - stage_start.elapsed().as_secs_f64()).max(0.0);
+            let radii_left = radii.len() - radius_attempt;
+            let fair_share = stage_remaining / radii_left as f64;
+
+            // On the final candidate-width stage, use the budget policy learned from
+            // medium_02: give K=16 a short chance, then reserve real time for K=32.
+            let final_width_stage = neighborhood_attempt + 1 == config.max_attempts;
+            let requested_seconds =
+                if final_width_stage && max_changes == config.max_changes {
+                    35.0
+                } else if final_width_stage
+                    && max_changes.saturating_mul(2) == config.max_changes
+                {
+                    15.0
+                } else {
+                    fair_share
+                };
+            detail.search_seconds = requested_seconds
+                .min(stage_remaining)
+                .min(remaining);
+            if detail.search_seconds <= 0.0 {
+                detail.termination = if remaining <= 0.0 { "time_limit" } else { "neighborhood_time_limit" }.into();
+                diagnostics.attempts.push(detail);
+                if remaining <= 0.0 {
+                    diagnostics.termination = RestrictedReoptTermination::TimeLimit; break 'neighborhoods;
+                }
+                diagnostics.termination = RestrictedReoptTermination::AttemptLimit; break;
+            }
+            let result = search(Options {
+                time_limit: detail.search_seconds, node_limit: Some(node_limit),
+                seed: mix(seed ^ neighborhood_attempt as u64),
+            }, &fixings, &center);
+            let report = match result {
+                Ok(report) => report,
+                Err(error) => {
+                    detail.termination = "search_error".into(); detail.message = Some(format!("{error:#}"));
+                    detail.elapsed_seconds = attempt_start.elapsed().as_secs_f64(); diagnostics.attempts.push(detail);
+                    diagnostics.termination = RestrictedReoptTermination::SearchFailure; break 'neighborhoods;
+                }
+            };
+            detail.termination = report.termination.as_str().into(); detail.nodes = report.stats.nodes;
+            detail.lp_solves = report.stats.lp_solves; detail.message = report.message;
+            detail.semantic_branches = report.stats.semantic_branches;
+            detail.pruned_radius = report.stats.pruned_radius;
+            detail.radius_keep_fixings = report.stats.radius_keep_fixings;
+            if let Some(candidate) = report.incumbent {
+                // Recheck the original model, frozen exterior and actual changed
+                // blocks. A backend must not silently widen either restriction.
+                let validation = bnb::validate_incumbent(instance, &candidate);
+                let exterior_ok = fixings.iter().all(|(id, (lo, hi))|
+                    candidate.entries.get(id).is_some_and(|x| x >= lo && x <= hi));
+                let changes = problem.changed_blocks(state, &candidate, &plan.selected);
+                let radius_ok = changes <= max_changes
+                    && center.changes(&candidate).is_ok_and(|count| count == changes);
+                detail.actual_changes = Some(changes);
+                match validation {
+                    Ok(objective) if exterior_ok && radius_ok => {
+                        diagnostics.final_feasible = true; diagnostics.objective = Some(objective);
+                        diagnostics.termination = RestrictedReoptTermination::Feasible;
+                        incumbent = Some(candidate);
+                    }
+                    other => {
+                        diagnostics.termination = RestrictedReoptTermination::FinalValidationFailed;
+                        detail.termination = "final_validation_failed".into();
+                        detail.message = Some(match other {
+                            Err(error) => error.to_string(),
+                            _ if !exterior_ok => "Candidate violates neighborhood fixings".into(),
+                            _ => "Candidate violates semantic radius or block-distance encoding".into(),
+                        });
+                    }
+                }
                 detail.elapsed_seconds = attempt_start.elapsed().as_secs_f64(); diagnostics.attempts.push(detail);
-                diagnostics.termination = RestrictedReoptTermination::SearchFailure; break;
+                break 'neighborhoods;
             }
-        };
-        detail.termination = report.termination.as_str().into(); detail.nodes = report.stats.nodes;
-        detail.lp_solves = report.stats.lp_solves; detail.message = report.message;
-        if let Some(candidate) = report.incumbent {
-            // Recompute objective, domain and every original row; also check the
-            // exterior so a broken backend cannot silently widen a neighborhood.
-            let validation = bnb::validate_incumbent(instance, &candidate);
-            let exterior_ok = fixings.iter().all(|(id, (lo, hi))|
-                candidate.entries.get(id).is_some_and(|x| x >= lo && x <= hi));
-            match validation {
-                Ok(objective) if exterior_ok => {
-                    diagnostics.final_feasible = true; diagnostics.objective = Some(objective);
-                    diagnostics.termination = RestrictedReoptTermination::Feasible;
-                    incumbent = Some(candidate);
+            diagnostics.termination = match report.termination {
+                Termination::Infeasible => {
+                    proven_infeasible.entry(signature.clone())
+                        .and_modify(|old| *old = (*old).max(max_changes)).or_insert(max_changes);
+                    RestrictedReoptTermination::NeighborhoodInfeasible
                 }
-                other => {
-                    diagnostics.termination = RestrictedReoptTermination::FinalValidationFailed;
-                    detail.termination = "final_validation_failed".into();
-                    detail.message = Some(match other {
-                        Err(error) => error.to_string(), _ => "Candidate violates neighborhood fixings".into(),
-                    });
+                Termination::LpFailure | Termination::NumericalFailure => RestrictedReoptTermination::SearchFailure,
+                Termination::Feasible | Termination::Optimal => {
+                    detail.message = Some("Search reported success without an incumbent".into());
+                    RestrictedReoptTermination::SearchFailure
                 }
-            }
+                _ => RestrictedReoptTermination::AttemptLimit,
+            };
+            // Releasing every candidate does NOT remove a binding radius. A
+            // small-K proof must still permit the next, larger-K attempt.
+            let stop = diagnostics.termination == RestrictedReoptTermination::SearchFailure
+                || (full_release && max_changes >= plan.selected.len()
+                    && report.termination == Termination::Infeasible);
             detail.elapsed_seconds = attempt_start.elapsed().as_secs_f64(); diagnostics.attempts.push(detail);
-            break;
+            if stop { break 'neighborhoods; }
         }
-        diagnostics.termination = match report.termination {
-            Termination::Infeasible => {
-                proven_infeasible.insert(signature);
-                RestrictedReoptTermination::NeighborhoodInfeasible
-            }
-            Termination::LpFailure | Termination::NumericalFailure => RestrictedReoptTermination::SearchFailure,
-            Termination::Feasible | Termination::Optimal => {
-                detail.message = Some("Search reported success without an incumbent".into());
-                RestrictedReoptTermination::SearchFailure
-            }
-            _ => RestrictedReoptTermination::AttemptLimit,
-        };
-        let stop = diagnostics.termination == RestrictedReoptTermination::SearchFailure
-            || (full_release && report.termination == Termination::Infeasible);
-        detail.elapsed_seconds = attempt_start.elapsed().as_secs_f64(); diagnostics.attempts.push(detail);
-        if stop { break; }
     }
     if incumbent.is_none()
         && matches!(diagnostics.termination, RestrictedReoptTermination::AttemptLimit

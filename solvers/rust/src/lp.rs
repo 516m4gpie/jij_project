@@ -6,6 +6,14 @@ use std::{collections::HashMap, ffi::c_void, ptr};
 
 pub type Bounds = HashMap<u64, (f64, f64)>;
 
+/// A search-local inequality, expressed using original variable IDs. It never
+/// changes the OMMX instance and exists only in this LP workspace.
+#[derive(Debug, Clone)]
+pub(crate) struct LocalRow {
+    pub terms: Vec<(u64, f64)>,
+    pub upper: f64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum LpStatus {
     Optimal,
@@ -60,6 +68,10 @@ impl Drop for LpRelaxation {
 
 impl LpRelaxation {
     pub fn new(instance: &Instance) -> Result<Self> {
+        Self::new_with_local_rows(instance, &[])
+    }
+
+    pub(crate) fn new_with_local_rows(instance: &Instance, local_rows: &[LocalRow]) -> Result<Self> {
         let variables = instance.decision_variables();
         ensure!(
             !variables.is_empty() && instance.removed_constraints().is_empty(),
@@ -85,7 +97,7 @@ impl LpRelaxation {
         let lower: Vec<_> = variables.values().map(|v| v.bound().lower()).collect();
         let upper: Vec<_> = variables.values().map(|v| v.bound().upper()).collect();
         let n = HighsInt::try_from(ids.len())?;
-        let m = HighsInt::try_from(instance.constraints().len())?;
+        let m = HighsInt::try_from(instance.constraints().len() + local_rows.len())?;
         let mut costs = vec![0.0; ids.len()];
         for (id, coefficient) in instance.objective().linear_terms() {
             costs[columns[&id.into_inner()]] = coefficient.into_inner();
@@ -103,6 +115,19 @@ impl LpRelaxation {
             for (id, coefficient) in constraint.function.linear_terms() {
                 indices.push(HighsInt::try_from(columns[&id.into_inner()])?);
                 values.push(coefficient.into_inner());
+            }
+            starts.push(HighsInt::try_from(indices.len())?);
+        }
+        for row in local_rows {
+            ensure!(row.upper.is_finite(), "Non-finite local row bound");
+            row_lower.push(f64::NEG_INFINITY);
+            row_upper.push(row.upper);
+            for &(id, coefficient) in &row.terms {
+                ensure!(coefficient.is_finite(), "Non-finite local row coefficient");
+                let col = columns.get(&id)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown local-row variable {id}"))?;
+                indices.push(HighsInt::try_from(*col)?);
+                values.push(coefficient);
             }
             starts.push(HighsInt::try_from(indices.len())?);
         }
