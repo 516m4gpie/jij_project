@@ -2,7 +2,7 @@
 // then it's just a regular dfs bnb (search function)
 use crate::lp::{Bounds, LpRelaxation, LpResult, LpStatus};
 use anyhow::{Result, ensure};
-use ommx::{ATol, Evaluate, Instance, Kind, Sense, v1::State};
+use ommx::{ATol, Evaluate, Instance, Kind, Sense, VariableID, v1::State};
 use serde_json::{Value, json};
 use std::{collections::HashMap, time::Instant};
 
@@ -14,6 +14,8 @@ pub const OBJECTIVE_REL_TOL: f64 = 1e-9;
 //TERMINATION
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Termination {
+    /// A validated incumbent was found; optimality was not requested.
+    Feasible,
     Optimal,
     Infeasible,
     TimeLimit,
@@ -25,6 +27,7 @@ pub enum Termination {
 impl Termination {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Feasible => "feasible",
             Self::Optimal => "optimal_within_tolerances",
             Self::Infeasible => "infeasible",
             Self::TimeLimit => "time_limit",
@@ -35,6 +38,14 @@ impl Termination {
         }
     }
 }
+
+/// Feasibility search still uses the original LP objective as a search guide,
+/// but stops at its first validated integer point and exports no dual bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchGoal { Optimize, FirstFeasible }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchScope { OriginalModel, RootRestricted }
 
 //OPTIONS
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +78,9 @@ pub struct Statistics {
 //FINAL OUTPUT
 #[derive(Debug)]
 pub struct SearchReport {
+    pub goal: SearchGoal,
+    pub scope: SearchScope,
+    pub root_fixed_variables: usize,
     pub incumbent: Option<State>,
     pub objective: Option<f64>,
     // lower bound for minimization; upper bound for maximization. None = unavailable.
@@ -87,7 +101,12 @@ impl SearchReport {
             "feasible": self.incumbent.is_some(), "objective": self.objective,
             "best_bound": self.best_bound, "relative_gap": self.relative_gap,
             "bound_direction": if self.minimize { "lower" } else { "upper" },
-            "bound_provenance": "optimal LP relaxations, inherited over the complete search frontier",
+            "search_goal": match self.goal { SearchGoal::Optimize => "optimize", SearchGoal::FirstFeasible => "first_feasible" },
+            "bound_scope": match self.scope { SearchScope::OriginalModel => "original_model", SearchScope::RootRestricted => "restricted_neighborhood" },
+            "root_fixed_variables": self.root_fixed_variables,
+            "bound_provenance": if self.goal == SearchGoal::FirstFeasible {
+                "not exported by feasibility search"
+            } else { "optimal LP relaxations over the search frontier in bound_scope" },
             "unresolved_nodes": self.unresolved_nodes, "message": self.message,
             "nodes": s.nodes, "lp_solves": s.lp_solves, "branches": s.branches,
             "pruned_infeasible": s.pruned_infeasible, "pruned_bound": s.pruned_bound,
@@ -138,13 +157,7 @@ pub fn solve_with_report_and_incumbent(
     incumbent: Option<&State>,
 ) -> Result<SearchReport> {
     solve_with_options_and_incumbent(
-        instance,
-        Options {
-            time_limit,
-            node_limit: None,
-            seed,
-        },
-        incumbent,
+        instance, Options { time_limit, node_limit: None, seed }, incumbent,
     )
 }
 
@@ -171,38 +184,86 @@ pub fn solve_with_options_and_incumbent(
     })
 }
 
-/// Reject missing/extra IDs, nonfinite or nonbinary entries, and any original-
-/// model violation. Invalid supplied seeds are errors, never pruning cutoffs.
-fn validate_incumbent(instance: &Instance, state: &State) -> Result<f64> {
-    ensure!(
-        state.entries.len() == instance.decision_variables().len(),
-        "Warm start must contain exactly the original decision variables"
-    );
+/// Reusable LP workspace for independently rooted restricted searches. Every
+/// call gets a fresh tree and receives ALL fixings; only the LP model is reused.
+/// No local incumbent, frontier, or bound is carried into another search.
+pub struct RestrictedSearch<'a> {
+    instance: &'a Instance,
+    lp: Option<LpRelaxation>,
+}
+
+impl<'a> RestrictedSearch<'a> {
+    pub fn new(instance: &'a Instance) -> Result<Self> {
+        validate_input(instance, Options { time_limit: 0.0, node_limit: None, seed: 0 })?;
+        Ok(Self { instance, lp: None })
+    }
+
+    pub fn solve(
+        &mut self, options: Options, fixings: &Bounds, goal: SearchGoal,
+    ) -> Result<SearchReport> {
+        let start = Instant::now();
+        ensure!(options.time_limit.is_finite() && options.time_limit >= 0.0,
+            "Time limit must be finite and nonnegative");
+        validate_root_fixings(self.instance, fixings)?;
+        let instance = self.instance;
+        let lp = &mut self.lp;
+        search_with_root_bounds(instance, options, start, None, fixings, goal,
+            SearchScope::RootRestricted, |bounds, remaining| {
+                if lp.is_none() { *lp = Some(LpRelaxation::new(instance)?); }
+                let remaining = remaining.min(options.time_limit - start.elapsed().as_secs_f64());
+                lp.as_mut().unwrap().solve(bounds, remaining.max(0.0))
+            })
+    }
+}
+
+/// Bounds/proofs from this entry point belong ONLY to the restricted model.
+pub fn solve_with_options_and_fixings(
+    instance: &Instance, options: Options, fixings: &Bounds,
+) -> Result<SearchReport> {
+    RestrictedSearch::new(instance)?.solve(options, fixings, SearchGoal::Optimize)
+}
+
+pub fn find_feasible_with_options_and_fixings(
+    instance: &Instance, options: Options, fixings: &Bounds,
+) -> Result<SearchReport> {
+    RestrictedSearch::new(instance)?.solve(options, fixings, SearchGoal::FirstFeasible)
+}
+
+fn validate_root_fixings(instance: &Instance, fixings: &Bounds) -> Result<()> {
+    for (&id, &(lower, upper)) in fixings {
+        ensure!(lower.is_finite() && lower == upper && (lower == 0.0 || lower == 1.0),
+            "Root fixing for variable {id} must be exactly (0,0) or (1,1)");
+        let variable = instance.decision_variables().get(&VariableID::from(id))
+            .ok_or_else(|| anyhow::anyhow!("Unknown root-fixing variable {id}"))?;
+        ensure!(lower >= variable.bound().lower() && lower <= variable.bound().upper(),
+            "Root fixing violates original bounds for variable {id}");
+    }
+    Ok(())
+}
+
+/// Validate a complete binary assignment, without requiring row feasibility.
+pub(crate) fn validate_binary_assignment(instance: &Instance, state: &State) -> Result<()> {
+    ensure!(state.entries.len() == instance.decision_variables().len(),
+        "Assignment must contain exactly the original decision variables");
     for (id, variable) in instance.decision_variables() {
         let id = id.into_inner();
-        let value = state
-            .entries
-            .get(&id)
-            .ok_or_else(|| anyhow::anyhow!("Warm start omitted variable {id}"))?;
-        ensure!(
-            value.is_finite() && (*value == 0.0 || *value == 1.0),
-            "Warm start must be binary and finite for variable {id}"
-        );
-        ensure!(
-            *value >= variable.bound().lower() - FEASIBILITY_TOL
-                && *value <= variable.bound().upper() + FEASIBILITY_TOL,
-            "Warm start violates the original bounds for variable {id}"
-        );
+        let value = state.entries.get(&id)
+            .ok_or_else(|| anyhow::anyhow!("Assignment omitted variable {id}"))?;
+        ensure!(value.is_finite() && (*value == 0.0 || *value == 1.0),
+            "Assignment must be binary and finite for variable {id}");
+        ensure!(*value >= variable.bound().lower() && *value <= variable.bound().upper(),
+            "Assignment violates original bounds for variable {id}");
     }
+    Ok(())
+}
+
+/// Reject missing/extra IDs, nonfinite or nonbinary entries, and any original-
+/// model violation. Invalid supplied seeds are errors, never pruning cutoffs.
+pub(crate) fn validate_incumbent(instance: &Instance, state: &State) -> Result<f64> {
+    validate_binary_assignment(instance, state)?;
     let checked = instance.evaluate(state, ATol::new(FEASIBILITY_TOL)?)?;
-    ensure!(
-        checked.feasible(),
-        "Warm start is infeasible in the original model"
-    );
-    ensure!(
-        checked.objective().is_finite(),
-        "Warm start objective is non-finite"
-    );
+    ensure!(checked.feasible(), "Warm start is infeasible in the original model");
+    ensure!(checked.objective().is_finite(), "Warm start objective is non-finite");
     Ok(*checked.objective())
 }
 
@@ -264,6 +325,23 @@ fn search_with_incumbent<F>(
     options: Options,
     start: Instant,
     incumbent: Option<&State>,
+    solve_lp: F,
+) -> Result<SearchReport>
+where
+    F: FnMut(&Bounds, f64) -> Result<LpResult>,
+{
+    search_with_root_bounds(instance, options, start, incumbent, &Bounds::new(),
+        SearchGoal::Optimize, SearchScope::OriginalModel, solve_lp)
+}
+
+fn search_with_root_bounds<F>(
+    instance: &Instance,
+    options: Options,
+    start: Instant,
+    incumbent: Option<&State>,
+    root_bounds: &Bounds,
+    goal: SearchGoal,
+    scope: SearchScope,
     mut solve_lp: F,
 ) -> Result<SearchReport>
 where
@@ -275,11 +353,12 @@ where
         -1.0
     };
     let mut open = vec![Node {
-        bounds: Bounds::new(),
+        bounds: root_bounds.clone(),
         lower: f64::NEG_INFINITY,
         depth: 0,
     }];
     let mut report = SearchReport {
+        goal, scope, root_fixed_variables: root_bounds.len(),
         incumbent: None,
         objective: None,
         best_bound: None,
@@ -300,6 +379,9 @@ where
         // Validate even at zero budget. A seed is a primal cutoff, never a dual bound.
         let check_start = Instant::now();
         let objective = validate_incumbent(instance, state)?;
+        ensure!(root_bounds.iter().all(|(id, (lo, hi))|
+            state.entries.get(id).is_some_and(|v| v >= lo && v <= hi)),
+            "Incumbent violates root fixings");
         report.stats.validation_seconds += check_start.elapsed().as_secs_f64();
         upper = sign * objective;
         report.incumbent = Some(state.clone());
@@ -307,6 +389,11 @@ where
         report.stats.warm_start_accepted = true;
         report.stats.incumbent_updates = 1;
         report.stats.first_feasible_seconds = Some(start.elapsed().as_secs_f64());
+    }
+    if goal == SearchGoal::FirstFeasible && report.incumbent.is_some() {
+        report.termination = Termination::Feasible;
+        report.stats.elapsed_seconds = start.elapsed().as_secs_f64();
+        return Ok(report);
     }
     // integral LP leaves may close within objective tolerance, not exact arithmetic.
     // retain their actual bound instead of reporting incumbent == bound artificially.
@@ -351,6 +438,13 @@ where
         // pruning bc infeasible
         match result.status {
             LpStatus::Infeasible => {
+                if node.depth == 0 && report.incumbent.is_some() {
+                    report.termination = Termination::NumericalFailure;
+                    report.message =
+                        Some("Root LP is infeasible despite validated incumbent".into());
+                    open.push(node);
+                    break;
+                }
                 report.stats.pruned_infeasible += 1;
                 continue;
             }
@@ -444,6 +538,13 @@ where
                 .first_feasible_seconds
                 .get_or_insert(start.elapsed().as_secs_f64());
         }
+        if goal == SearchGoal::FirstFeasible {
+            // Preserve an unresolved frontier: no optimality claim, even at an
+            // integral root. The validated primal point is all this call needs.
+            open.push(node);
+            report.termination = Termination::Feasible;
+            break;
+        }
         let tolerance =
             OBJECTIVE_ABS_TOL + OBJECTIVE_REL_TOL * normalized.abs().max(node.lower.abs());
         if (normalized - node.lower).abs() > tolerance {
@@ -468,7 +569,7 @@ where
         .iter()
         .map(|n| n.lower)
         .fold(closed_lower.min(upper), f64::min);
-    report.best_bound = lower.is_finite().then_some(sign * lower);
+    report.best_bound = (goal == SearchGoal::Optimize && lower.is_finite()).then_some(sign * lower);
     report.relative_gap = report
         .objective
         .zip(report.best_bound)
@@ -523,3 +624,7 @@ mod tests;
 #[cfg(test)]
 #[path = "solver_tests/bnb_warm_start_test.rs"]
 mod warm_start_tests;
+
+#[cfg(test)]
+#[path = "solver_tests/bnb_restricted_test.rs"]
+mod restricted_tests;

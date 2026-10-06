@@ -141,7 +141,8 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
 
     // Keep the pre-repair diagnostics above; the repair result has its own
     // objective/feasibility fields because the construction may have changed.
-    let heuristic = match constructed {
+    let mut reopt_seed = None;
+    let mut heuristic = match constructed {
         Some(candidate) if candidate.feasible_incumbent().is_some() => {
             eprintln!(
                 "Repair: {}",
@@ -150,14 +151,17 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
             Some((candidate.state.into_assignment(), "construction"))
         }
         Some(candidate) => {
+            //we want to preserve candidate if repair fails, so we can do reopt on it
+            let construction_assignment = candidate.state.assignment().clone();
             let repair_start = Instant::now();
             let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
+            let repair_seconds = (remaining * 0.05).min(1.0);
             match crate::semantic_repair::repair_with_time_limit(
                 instance,
                 &lifted,
                 candidate,
                 crate::semantic_repair::RepairConfig::default(),
-                remaining,
+                repair_seconds,
             ) {
                 Ok(repaired) => {
                     let mut diagnostics = repaired.diagnostics.to_json();
@@ -166,6 +170,9 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
                     if repaired.feasible_incumbent().is_some() {
                         Some((repaired.state.into_assignment(), "semantic_repair"))
                     } else {
+                        // This is deliberately infeasible. It is NOT a B&B incumbent.
+                        // Restricted reoptimization will use it only as the exterior.
+                        reopt_seed = Some(repaired.state.into_assignment());
                         None
                     }
                 }
@@ -174,12 +181,62 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
                         "Repair: {}",
                         json!({"termination": "unavailable", "reason": error.to_string()})
                     );
+                    // Fall back to the complete constructive assignment.
+                    reopt_seed = Some(construction_assignment);
                     None
                 }
             }
         }
         None => None,
     };
+
+if heuristic.is_none() {
+    if let Some(exterior) = reopt_seed.as_ref() {
+        let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
+
+        // Spend only part of the remaining budget here.
+        // The unrestricted global B&B still gets the rest.
+        let reopt_seconds = (remaining * 0.40).min(45.0);
+
+        if reopt_seconds > 0.0 {
+            let reopt_config = crate::restricted_reopt::RestrictedReoptConfig {
+                time_limit: reopt_seconds,
+                initial_attempt_seconds: 1.0,
+                max_attempt_seconds: 40.0,
+                ..crate::restricted_reopt::RestrictedReoptConfig::default()
+            };
+
+            match crate::restricted_reopt::reoptimize_assignment(
+                instance,
+                &lifted,
+                exterior,
+                reopt_config,
+                seed,
+            ) {
+                Ok(result) => {
+                    eprintln!(
+                        "RestrictedReopt: {}",
+                        result.diagnostics.to_json()
+                    );
+
+                    if let Some(state) = result.incumbent {
+                        heuristic = Some((state, "restricted_reopt"));
+                    }
+                }
+
+                Err(error) => {
+                    eprintln!(
+                        "RestrictedReopt: {}",
+                        json!({
+                            "termination": "unavailable",
+                            "reason": error.to_string()
+                        })
+                    );
+                }
+            }
+        }
+    }
+}
     // time used for classification and support infrastructure is counted against the overall time
     let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
     // Only original-model-validated feasible candidates become B&B incumbents.

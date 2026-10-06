@@ -6,5 +6,6 @@ pub mod lifted;
 pub mod lp;
 pub mod semantic_repair;
 pub mod semantics;
+pub mod restricted_reopt;
 pub mod solver;
 pub use solver::solve;
