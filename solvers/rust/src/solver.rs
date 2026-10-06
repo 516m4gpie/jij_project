@@ -243,6 +243,43 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
             }
         }
     }
+
+    // Improve any feasible heuristic incumbent, regardless of its source.
+    // Borrow the seed so errors/unsupported cases keep the validated original.
+    if let Some((incumbent, source)) = heuristic.as_mut() {
+        let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
+        let local_seconds = (remaining * 0.10).min(5.0);
+        if local_seconds > 0.0 {
+            match crate::semantic_local_search::improve_with_time_limit(
+                instance,
+                &lifted,
+                incumbent,
+                crate::semantic_local_search::LocalSearchConfig::default(),
+                local_seconds,
+            ) {
+                Ok(result) => {
+                    let improved = result.diagnostics.accepted_single_moves
+                        + result.diagnostics.accepted_two_job_moves > 0;
+                    let mut diagnostics = result.diagnostics.to_json();
+                    diagnostics["input_source"] = json!(*source);
+                    eprintln!("LocalSearch: {}", diagnostics);
+                    if let Some(state) = result.incumbent {
+                        *incumbent = state;
+                        if improved { *source = "semantic_local_search"; }
+                    }
+                }
+                Err(error) => eprintln!(
+                    "LocalSearch: {}",
+                    json!({"termination": "unavailable", "reason": error.to_string()})
+                ),
+            }
+        } else {
+            eprintln!("LocalSearch: {}", json!({"termination": "skipped_no_time"}));
+        }
+    } else {
+        eprintln!("LocalSearch: {}", json!({"termination": "skipped_no_feasible_incumbent"}));
+    }
+
     // time used for classification and support infrastructure is counted against the overall time
     let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
     // Only original-model-validated feasible candidates become B&B incumbents.

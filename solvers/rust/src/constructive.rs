@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Mutable selections and activities; none of the lifted objects are mutated.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HeuristicState {
     selected: BTreeMap<i64, Option<StartCandidate>>,
     values: State,
@@ -28,6 +28,49 @@ pub struct HeuristicState {
 }
 
 impl HeuristicState {
+    /// Load a complete feasible incumbent from any solver stage into the same
+    /// semantic state used by construction/repair. The lift must describe this
+    /// exact, unchanged Instance. Unlifted assignment values are preserved.
+    pub fn from_feasible_assignment(
+        instance: &Instance,
+        lifted: &LiftedModel<'_>,
+        assignment: &State,
+    ) -> Result<Self> {
+        ensure!(
+            instance.removed_constraints().is_empty()
+                && instance.objective().as_linear().is_some()
+                && instance.constraints().values().all(|c| c.function.as_linear().is_some())
+                && instance.decision_variables().values().all(|v|
+                    v.kind() == Kind::Binary && v.substituted_value().is_none()),
+            "Semantic incumbent requires an untransformed binary linear model"
+        );
+        let objective = crate::bnb::validate_incumbent(instance, assignment)?;
+        let mut selected = BTreeMap::new();
+        for (&job, choice) in lifted.jobs() {
+            let domain = lifted.job_domain(job).context("Missing incumbent job domain")?;
+            let mut chosen = choice.variable_ids.iter().copied()
+                .filter(|id| assignment.entries.get(id).copied() == Some(1.0));
+            let id = chosen.next().context("Incumbent has an unassigned lifted job")?;
+            ensure!(chosen.next().is_none(), "Incumbent selects multiple starts for job {job}");
+            let start = domain.effective_available.iter().find(|c| c.variable_id == id)
+                .context("Incumbent selection is outside the effective job domain")?;
+            selected.insert(job, Some(*start));
+        }
+        let mut activities = Vec::with_capacity(lifted.structure().rows.len());
+        for row in &lifted.structure().rows {
+            let mut activity = 0.0;
+            for &(id, coefficient) in &row.terms {
+                activity += coefficient * assignment.entries.get(&id)
+                    .context("Lifted row contains a variable absent from the incumbent")?;
+            }
+            ensure!(activity.is_finite()
+                && violation(row.equality, row.rhs, activity) <= FEASIBILITY_TOL,
+                "Lifted row activities disagree with original-model feasibility");
+            activities.push(activity);
+        }
+        Ok(Self { selected, values: assignment.clone(), objective, activities })
+    }
+
     pub fn selected(&self) -> &BTreeMap<i64, Option<StartCandidate>> {
         &self.selected
     }
@@ -114,10 +157,7 @@ impl HeuristicState {
         Ok(())
     }
 
-    /// Atomically replace one selected lifted job/start by another effective-domain
-    /// candidate. Semantic repair uses this instead of mutating the state fields
-    /// directly, keeping the exactly-one job invariant and canonical row activities
-    /// synchronized in one place.
+    /// Compatibility entry point for single-job semantic repair.
     pub(crate) fn move_selection(
         &mut self,
         lifted: &LiftedModel<'_>,
@@ -126,46 +166,67 @@ impl HeuristicState {
         to: StartCandidate,
         objective_delta: f64,
     ) -> Result<()> {
-        ensure!(from != to, "Repair move must change the selected start");
-        ensure!(
-            self.selected.get(&job_id).copied().flatten() == Some(from),
-            "Repair move source is not the current selection for job {job_id}"
-        );
-        let domain = lifted
-            .job_domain(job_id)
-            .context("Missing repair job domain")?;
-        ensure!(
-            domain.candidate(from.time) == Some(&from) && domain.candidate(to.time) == Some(&to),
-            "Repair move source or target is outside the effective job domain"
-        );
+        self.move_selections(lifted, &[(job_id, from, to)], objective_delta)
+    }
 
-        let owner = lifted
-            .choice_group_for_job(job_id)
-            .context("Missing repair job owner")?;
-        ensure!(
-            owner.contains(from.variable_id) && owner.contains(to.variable_id),
-            "Repair move candidates do not share the selected job owner"
-        );
+    /// Commit one relocation or a two-job reschedule as ONE transaction.
+    /// This checks structural/arithmetic invariants, not row feasibility: repair
+    /// may be infeasible, whereas local search checks the combined move first.
+    pub(crate) fn move_selections(
+        &mut self,
+        lifted: &LiftedModel<'_>,
+        moves: &[(i64, StartCandidate, StartCandidate)],
+        objective_delta: f64,
+    ) -> Result<()> {
+        ensure!((1..=2).contains(&moves.len()), "Expected one or two semantic relocations");
+        ensure!(moves.len() == 1 || moves[0].0 != moves[1].0,
+            "Two-job move must involve distinct jobs");
+        let mut deltas = BTreeMap::<usize, f64>::new();
+        for &(job_id, from, to) in moves {
+            ensure!(from != to, "Semantic move must change the selected start");
+            ensure!(
+                self.selected.get(&job_id).copied().flatten() == Some(from),
+                "Semantic move source is not the current selection for job {job_id}"
+            );
+            let domain = lifted
+                .job_domain(job_id)
+                .context("Missing semantic job domain")?;
+            ensure!(
+                domain.candidate(from.time) == Some(&from) && domain.candidate(to.time) == Some(&to),
+                "Semantic move source or target is outside the effective job domain"
+            );
 
-        let from_effects = lifted
-            .candidate_effects(from.variable_id)
-            .context("Missing source candidate effects")?;
-        let to_effects = lifted
-            .candidate_effects(to.variable_id)
-            .context("Missing target candidate effects")?;
-        ensure!(
-            self.values.entries.get(&from.variable_id).copied() == Some(1.0)
-                && self.values.entries.get(&to.variable_id).copied() == Some(0.0),
-            "Repair move binaries are inconsistent with the selected job state"
-        );
+            let owner = lifted
+                .choice_group_for_job(job_id)
+                .context("Missing semantic job owner")?;
+            ensure!(
+                owner.contains(from.variable_id) && owner.contains(to.variable_id),
+                "Semantic move candidates do not share the selected job owner"
+            );
 
-        let affected = lifted
-            .affected_rows_for_move(job_id, from.time, to.time)
-            .context("Repair move candidates are absent from the lifted job")?;
-        let mut updated_activities = Vec::with_capacity(affected.len());
-        for row in affected {
-            let delta = to_effects.effect_on_row(row).unwrap_or(0.0)
-                - from_effects.effect_on_row(row).unwrap_or(0.0);
+            let from_effects = lifted
+                .candidate_effects(from.variable_id)
+                .context("Missing source candidate effects")?;
+            let to_effects = lifted
+                .candidate_effects(to.variable_id)
+                .context("Missing target candidate effects")?;
+            ensure!(
+                self.values.entries.get(&from.variable_id).copied() == Some(1.0)
+                    && self.values.entries.get(&to.variable_id).copied() == Some(0.0),
+                "Semantic move binaries are inconsistent with the selected job state"
+            );
+
+            let affected = lifted
+                .affected_rows_for_move(job_id, from.time, to.time)
+                .context("Semantic move candidates are absent from the lifted job")?;
+            for row in affected {
+                let delta = to_effects.effect_on_row(row).unwrap_or(0.0)
+                    - from_effects.effect_on_row(row).unwrap_or(0.0);
+                *deltas.entry(row).or_default() += delta;
+            }
+        }
+        let mut updated_activities = Vec::with_capacity(deltas.len());
+        for (row, delta) in deltas {
             let next = self.activities[row] + delta;
             ensure!(
                 next.is_finite(),
@@ -180,9 +241,11 @@ impl HeuristicState {
         );
 
         // Mutate only after every arithmetic/invariant check above succeeds.
-        self.values.entries.insert(from.variable_id, 0.0);
-        self.values.entries.insert(to.variable_id, 1.0);
-        self.selected.insert(job_id, Some(to));
+        for &(job_id, from, to) in moves {
+            self.values.entries.insert(from.variable_id, 0.0);
+            self.values.entries.insert(to.variable_id, 1.0);
+            self.selected.insert(job_id, Some(to));
+        }
         self.objective = next_objective;
         for (row, activity) in updated_activities {
             self.activities[row] = activity;

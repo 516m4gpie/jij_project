@@ -5,6 +5,7 @@ pub mod constructive;
 pub mod lifted;
 pub mod lp;
 pub mod semantic_repair;
+pub mod semantic_local_search;
 pub mod semantics;
 pub mod restricted_reopt;
 pub mod solver;
