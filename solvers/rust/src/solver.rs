@@ -227,16 +227,29 @@ let constructed = match crate::constructive::dynamic::construct_with_time_limit(
             if reopt_seconds > 0.0 {
                 let reopt_config = crate::restricted_reopt::RestrictedReoptConfig {
                     time_limit: reopt_seconds,
-                    // Candidate width and the number of moved jobs are independent.
-                    // Each width stage shares its time across K = 2, 4, 8, 16, 32.
+                    max_blocker_depth: 4,
+                    max_escape_moves: 3,
+                    max_attempts: 7,
+
+                    initial_max_blocks: 8,
+                    max_blocks: 512,
+
+                    initial_max_free_variables: 256,
+                    max_free_variables: 16_384,
+                    max_blockers_per_row: 3,
+                    planning_work_limit: 64_000_000,
+                    max_witnesses_per_block: 2,
+                    max_path_rows: 4096,
+                    allow_full_release: false,
+
                     initial_max_changes: 2,
-                    max_changes: 32,
-                    max_radius_attempts: 5,
+                    max_changes: 512,
+                    max_radius_attempts: 10,
                     initial_attempt_seconds: 2.0,
                     max_attempt_seconds: 52.0,
+
                     ..crate::restricted_reopt::RestrictedReoptConfig::default()
                 };
-
                 match crate::restricted_reopt::reoptimize_assignment(
                     instance,
                     &lifted,

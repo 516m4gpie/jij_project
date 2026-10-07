@@ -1,4 +1,5 @@
 //! Algorithm entry point. Edit solver.rs; CLI/OMMX support is provided.
+#![recursion_limit = "256"]  //rust json! macro can recurse deeply now on large instances, without this rust complains about recursion limit
 pub mod bnb;
 pub mod classify;
 pub mod constructive;
@@ -8,5 +9,6 @@ pub mod semantic_repair;
 pub mod semantic_local_search;
 pub mod semantics;
 pub mod restricted_reopt;
+pub(crate) mod search_budget;
 pub mod solver;
 pub use solver::solve;
