@@ -1,6 +1,7 @@
 // defines several supporting enums and structs for configs, stats, reporting, termination status, node structure.
 // Plain optimization uses DFS; centered restricted feasibility uses a priority queue.
-use crate::lp::{Bounds, LocalRow, LpRelaxation, LpResult, LpStatus};
+use crate::lp::{Bounds, LocalRow, LpRelaxation, LpResult, LpStatus, ResidualLpSize, ResidualModel, ResidualSeed};
+use crate::search_budget::{Deadline, timed_out};
 use anyhow::{Result, ensure};
 use ommx::{ATol, Evaluate, Instance, Kind, Sense, VariableID, v1::State};
 use serde_json::{Value, json};
@@ -182,6 +183,8 @@ pub struct Statistics {
     pub lp_seconds: f64,
     pub validation_seconds: f64,
     pub elapsed_seconds: f64,
+    pub residual_lp: Option<ResidualLpSize>,
+    pub residual_build_seconds: f64,
 }
 
 //FINAL OUTPUT
@@ -233,6 +236,14 @@ impl SearchReport {
             "first_feasible_seconds": s.first_feasible_seconds,
             "setup_seconds": s.setup_seconds, "lp_seconds": s.lp_seconds,
             "validation_seconds": s.validation_seconds, "elapsed_seconds": s.elapsed_seconds,
+            "residual_lp": s.residual_lp.map(|d| json!({
+                "columns": d.columns, "rows": d.rows, "nonzeros": d.nonzeros,
+                "fixed_columns": d.fixed_columns,
+                "constant_rows_removed": d.constant_rows_removed,
+                "constant_infeasible": d.constant_infeasible,
+                "indexed_build": d.indexed_build, "source_rows_visited": d.source_rows_visited,
+            })),
+            "residual_build_seconds": s.residual_build_seconds,
             "seed": self.seed, "deterministic": true,
             "integrality_tolerance": INTEGRAL_TOL, "feasibility_tolerance": FEASIBILITY_TOL,
             "objective_absolute_tolerance": OBJECTIVE_ABS_TOL,
@@ -363,14 +374,20 @@ pub fn solve_with_options_and_incumbent(
 /// No local incumbent, frontier, or bound is carried into another search.
 pub struct RestrictedSearch<'a> {
     instance: &'a Instance,
+    residual: Option<ResidualModel>,
     lp: Option<LpRelaxation>,
     lp_center: Option<CenteredNeighborhood>,
+    residual_epoch: Option<usize>,
 }
 
 impl<'a> RestrictedSearch<'a> {
     pub fn new(instance: &'a Instance) -> Result<Self> {
-        validate_input(instance, Options { time_limit: 0.0, node_limit: None, seed: 0 })?;
-        Ok(Self { instance, lp: None, lp_center: None })
+        Self::new_with_deadline(instance, Deadline::unlimited())
+    }
+
+    pub(crate) fn new_with_deadline(instance: &'a Instance, deadline: Deadline) -> Result<Self> {
+        validate_input_checked(instance, Options { time_limit: 0.0, node_limit: None, seed: 0 }, deadline)?;
+        Ok(Self { instance, residual: None, lp: None, lp_center: None, residual_epoch: None })
     }
 
     pub fn solve(
@@ -386,6 +403,68 @@ impl<'a> RestrictedSearch<'a> {
         self.solve_internal(options, fixings, SearchGoal::FirstFeasible, Some(center))
     }
 
+    /// The reopt caller owns the neighborhood epoch: it changes whenever the
+    /// exterior changes, and stays fixed only while trying radii of that width.
+    /// Preparation is explicitly outside every radius's tree-search slice.
+    pub(crate) fn prepare_indexed(
+        &mut self, fixings: &Bounds, seed: &ResidualSeed<'_, '_>, epoch: usize, deadline: Deadline,
+    ) -> Result<ResidualLpSize> {
+        deadline.check()?;
+        if self.residual_epoch == Some(epoch) {
+            if let Some(model) = &self.residual { return Ok(model.size()); }
+        }
+        self.lp = None; self.lp_center = None;
+        self.residual = None; self.residual_epoch = None;
+        validate_root_fixings(self.instance, fixings, deadline)?;
+        let model = ResidualModel::from_seed(self.instance, fixings, seed, FEASIBILITY_TOL, deadline)?;
+        let size = model.size();
+        self.residual = Some(model); self.residual_epoch = Some(epoch);
+        Ok(size)
+    }
+
+    pub(crate) fn prepare_radius(
+        &mut self, center: &CenteredNeighborhood, epoch: usize, deadline: Deadline,
+    ) -> Result<()> {
+        deadline.check()?;
+        ensure!(self.residual_epoch == Some(epoch) && self.residual.is_some(),
+            "Radius preparation requires the current neighborhood residual");
+        center.validate(self.instance)?;
+        if self.lp_center.as_ref() != Some(center) || self.lp.is_none() {
+            self.lp = None; self.lp_center = None;
+            let lp = self.residual.as_ref().unwrap().relaxation(&[center.radius_row()], deadline)?;
+            // HiGHS model loading is not preemptible. Do not start the tree if
+            // that individual call exhausted the parent stage's deadline.
+            deadline.check()?;
+            self.lp = Some(lp); self.lp_center = Some(center.clone());
+        }
+        deadline.check()
+    }
+
+    /// No lazy construction here: an unprepared or stale cache is an error,
+    /// never a reason to spend the tree slice rebuilding the original model.
+    pub(crate) fn solve_prepared_centered(
+        &mut self, mut options: Options, fixings: &Bounds, center: &CenteredNeighborhood,
+        epoch: usize, deadline: Deadline,
+    ) -> Result<SearchReport> {
+        let start = Instant::now();
+        ensure!(options.time_limit.is_finite() && options.time_limit >= 0.0,
+            "Time limit must be finite and nonnegative");
+        ensure!(self.residual_epoch == Some(epoch) && self.residual.is_some()
+            && self.lp_center.as_ref() == Some(center) && self.lp.is_some(),
+            "Search requires the prepared neighborhood and radius");
+        options.time_limit = options.time_limit.min(deadline.remaining());
+        let residual = self.residual.as_ref().unwrap();
+        let lp = self.lp.as_mut().unwrap();
+        let mut report = search_with_guidance(self.instance, options, start, None, fixings,
+            SearchGoal::FirstFeasible, SearchScope::RootRestricted, Some(center),
+            Some(&residual.fixed_values), |bounds, remaining| {
+                deadline.check()?;
+                lp.solve(bounds, remaining.min(deadline.remaining()))
+            })?;
+        report.stats.residual_lp = lp.residual_size().or(Some(residual.size()));
+        Ok(report)
+    }
+
     fn solve_internal(
         &mut self, options: Options, fixings: &Bounds, goal: SearchGoal,
         center: Option<&CenteredNeighborhood>,
@@ -393,25 +472,61 @@ impl<'a> RestrictedSearch<'a> {
         let start = Instant::now();
         ensure!(options.time_limit.is_finite() && options.time_limit >= 0.0,
             "Time limit must be finite and nonnegative");
-        validate_root_fixings(self.instance, fixings)?;
         if let Some(center) = center { center.validate(self.instance)?; }
-        // Rebuild only when the local row changes (including a return to plain
-        // search). No radius row can leak into another neighborhood/global B&B.
+        if options.time_limit == 0.0 || options.node_limit == Some(0) {
+            validate_root_fixings(self.instance, fixings, Deadline::unlimited())?;
+            return search_with_guidance(self.instance, options, start, None, fixings, goal,
+                SearchScope::RootRestricted, center, None,
+                |_, _| anyhow::bail!("Zero-budget search must not call the LP"));
+        }
+        let build_start = Instant::now();
+        let deadline = Deadline::new(start, options.time_limit);
+        // Public generic calls provide no epoch and own their all-in budget.
+        // The reopt path instead uses explicit prepare/search phases above.
+        {
+            self.lp = None;
+            self.residual = None; self.residual_epoch = None;
+            let prepared = (|| {
+                validate_root_fixings(self.instance, fixings, deadline)?;
+                ResidualModel::new(self.instance, fixings, FEASIBILITY_TOL, deadline)
+            })();
+            match prepared {
+                Ok(model) => { self.residual = Some(model); }
+                Err(error) if timed_out(&error) => {
+                    let mut report = search_with_guidance(self.instance,
+                        Options { time_limit: 0.0, ..options }, start, None, fixings, goal,
+                        SearchScope::RootRestricted, center, None,
+                        |_, _| anyhow::bail!("Preparation timeout must not call the LP"))?;
+                    report.message = Some(error.to_string());
+                    report.stats.residual_build_seconds = build_start.elapsed().as_secs_f64();
+                    return Ok(report);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let build_seconds = build_start.elapsed().as_secs_f64();
+        // Generic entry points keep their original all-in solve contract.
+        // Explicitly prepared reopt searches use the methods above instead.
         if self.lp_center.as_ref() != center {
             self.lp = None;
             self.lp_center = center.cloned();
         }
         let instance = self.instance;
         let lp = &mut self.lp;
-        search_with_guidance(instance, options, start, None, fixings, goal,
-            SearchScope::RootRestricted, center, |bounds, remaining| {
+        let residual = self.residual.as_ref().unwrap();
+        let mut report = search_with_guidance(instance, options, start, None, fixings, goal,
+            SearchScope::RootRestricted, center, Some(&residual.fixed_values), |bounds, remaining| {
                 if lp.is_none() {
                     let rows: Vec<_> = center.map(CenteredNeighborhood::radius_row).into_iter().collect();
-                    *lp = Some(LpRelaxation::new_with_local_rows(instance, &rows)?);
+                    *lp = Some(residual.relaxation(&rows, deadline)?);
                 }
                 let remaining = remaining.min(options.time_limit - start.elapsed().as_secs_f64());
                 lp.as_mut().unwrap().solve(bounds, remaining.max(0.0))
-            })
+            })?;
+        report.stats.residual_lp = self.lp.as_ref().and_then(LpRelaxation::residual_size)
+            .or(Some(residual.size()));
+        report.stats.residual_build_seconds = build_seconds;
+        Ok(report)
     }
 }
 
@@ -428,8 +543,11 @@ pub fn find_feasible_with_options_and_fixings(
     RestrictedSearch::new(instance)?.solve(options, fixings, SearchGoal::FirstFeasible)
 }
 
-fn validate_root_fixings(instance: &Instance, fixings: &Bounds) -> Result<()> {
+fn validate_root_fixings(instance: &Instance, fixings: &Bounds, deadline: Deadline) -> Result<()> {
+    deadline.check()?;
+    let mut work = 0;
     for (&id, &(lower, upper)) in fixings {
+        deadline.poll(&mut work)?;
         ensure!(lower.is_finite() && lower == upper && (lower == 0.0 || lower == 1.0),
             "Root fixing for variable {id} must be exactly (0,0) or (1,1)");
         let variable = instance.decision_variables().get(&VariableID::from(id))
@@ -437,7 +555,7 @@ fn validate_root_fixings(instance: &Instance, fixings: &Bounds) -> Result<()> {
         ensure!(lower >= variable.bound().lower() && lower <= variable.bound().upper(),
             "Root fixing violates original bounds for variable {id}");
     }
-    Ok(())
+    deadline.check()
 }
 
 /// Validate a complete binary assignment, without requiring row feasibility.
@@ -468,6 +586,12 @@ pub(crate) fn validate_incumbent(instance: &Instance, state: &State) -> Result<f
 
 //REJECT UNSUPPORTED PROBLEMS
 fn validate_input(instance: &Instance, options: Options) -> Result<()> {
+    validate_input_checked(instance, options, Deadline::unlimited())
+}
+
+fn validate_input_checked(instance: &Instance, options: Options, deadline: Deadline) -> Result<()> {
+    deadline.check()?;
+    let mut work = 0;
     ensure!(
         options.time_limit.is_finite() && options.time_limit >= 0.0,
         "Time limit must be finite and nonnegative"
@@ -480,27 +604,26 @@ fn validate_input(instance: &Instance, options: Options) -> Result<()> {
         instance.removed_constraints().is_empty(),
         "Expected an untransformed model"
     );
-    ensure!(
-        instance
-            .decision_variables()
-            .values()
-            .all(|v| v.kind() == Kind::Binary && v.substituted_value().is_none()),
-        "B0 supports unsubstituted binary variables only"
-    );
+    for v in instance.decision_variables().values() {
+        deadline.poll(&mut work)?;
+        ensure!(v.kind() == Kind::Binary && v.substituted_value().is_none(),
+            "B0 supports unsubstituted binary variables only");
+    }
     for f in std::iter::once(instance.objective())
         .chain(instance.constraints().values().map(|c| &c.function))
     {
+        deadline.poll(&mut work)?;
         ensure!(
             f.as_linear().is_some(),
             "B0 supports linear expressions only"
         );
-        ensure!(
-            f.constant_term().is_finite()
-                && f.linear_terms().all(|(_, c)| c.into_inner().is_finite()),
-            "Non-finite model coefficient"
-        );
+        ensure!(f.constant_term().is_finite(), "Non-finite model coefficient");
+        for (_, c) in f.linear_terms() {
+            deadline.poll(&mut work)?;
+            ensure!(c.into_inner().is_finite(), "Non-finite model coefficient");
+        }
     }
-    Ok(())
+    deadline.check()
 }
 
 // Preserve the original cold-search test seam for existing bnb_test.rs tests.
@@ -546,7 +669,7 @@ fn search_with_root_bounds<F>(
 where
     F: FnMut(&Bounds, f64) -> Result<LpResult>,
 {
-    search_with_guidance(instance, options, start, incumbent, root_bounds, goal, scope, None, solve_lp)
+    search_with_guidance(instance, options, start, incumbent, root_bounds, goal, scope, None, None, solve_lp)
 }
 
 fn search_with_guidance<F>(
@@ -558,6 +681,7 @@ fn search_with_guidance<F>(
     goal: SearchGoal,
     scope: SearchScope,
     center: Option<&CenteredNeighborhood>,
+    lp_fixed_values: Option<&HashMap<u64, f64>>,
     mut solve_lp: F,
 ) -> Result<SearchReport>
 where
@@ -648,10 +772,10 @@ where
                 }
             }
         }
-        // The LP interface still receives ALL restrictions on every call. Only
-        // queued nodes are sparse; siblings cannot inherit each other's bounds.
-        // With no root fixings, plain B&B avoids constructing an extra map.
-        let all_bounds = if root_bounds.is_empty() { None } else {
+        // Compact LPs have already substituted the immutable exterior. Pass
+        // only root-to-node changes; never clone the large exterior per node.
+        // The original/full LP test seam continues to receive all restrictions.
+        let all_bounds = if root_bounds.is_empty() || lp_fixed_values.is_some() { None } else {
             let mut combined = root_bounds.clone();
             combined.extend(node.bounds.iter().map(|(&id, &bound)| (id, bound)));
             Some(combined)
@@ -670,7 +794,7 @@ where
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                report.termination = Termination::LpFailure;
+                report.termination = if timed_out(&error) { Termination::TimeLimit } else { Termination::LpFailure };
                 report.message = Some(format!("{error:#}"));
                 open.push(node);
                 break;
@@ -714,7 +838,10 @@ where
             continue;
         }
         //branching
-        let ordinary_branch = match branch_variable(instance, lp_bounds, &result.values) {
+        let branch_result = if let Some(fixed) = lp_fixed_values {
+            branch_residual_variable(instance, root_bounds, &node.bounds, &result.values, fixed)
+        } else { branch_variable(instance, lp_bounds, &result.values) };
+        let ordinary_branch = match branch_result {
             Ok(branch) => branch,
             Err(error) => {
                 report.termination = Termination::NumericalFailure;
@@ -723,8 +850,8 @@ where
                 break;
             }
         };
-        // Always validate the full LP assignment above. A fully integral point
-        // needs no further semantic branching; validate it directly below.
+        // Every returned free value was checked above. An integral residual
+        // point is reconstructed and checked against the original model below.
         let semantic_branch = if ordinary_branch.is_some() {
             center.and_then(|c| c.branch(instance, root_bounds, &node.bounds, &result.values))
         } else { None };
@@ -755,13 +882,9 @@ where
             continue;
         }
         //generate ommx state
-        let state = State::from(
-            result
-                .values
-                .iter()
-                .map(|(&id, &x)| (id, x.round()))
-                .collect::<HashMap<_, _>>(),
-        );
+        let mut entries = lp_fixed_values.cloned().unwrap_or_default();
+        entries.extend(result.values.iter().map(|(&id, &x)| (id, x.round())));
+        let state = State::from(entries);
         if let Some(center) = center {
             let changes = center.changes(&state)?;
             if changes > center.max_changes {
@@ -839,6 +962,35 @@ where
     report.unresolved_nodes = open.len();
     report.stats.elapsed_seconds = start.elapsed().as_secs_f64();
     Ok(report)
+}
+
+/// Check the compact assignment without scanning/copying the fixed exterior at
+/// every node. The immutable fixed map was validated when the residual was built.
+fn branch_residual_variable(
+    instance: &Instance, root: &Bounds, bounds: &Bounds,
+    values: &HashMap<u64, f64>, fixed: &HashMap<u64, f64>,
+) -> Result<Option<(u64, f64)>> {
+    ensure!(values.len() + fixed.len() == instance.decision_variables().len(),
+        "LP returned an incomplete residual assignment");
+    let mut best: Option<(u64, f64, f64)> = None;
+    for (&id, &x) in values {
+        ensure!(!fixed.contains_key(&id), "Residual LP returned an eliminated variable {id}");
+        let variable = instance.decision_variables().get(&VariableID::from(id))
+            .ok_or_else(|| anyhow::anyhow!("Residual LP returned unknown variable {id}"))?;
+        let (lo, hi) = bounds.get(&id).or_else(|| root.get(&id)).copied().unwrap_or((0.0, 1.0));
+        let lo = lo.max(variable.bound().lower()).max(0.0).ceil();
+        let hi = hi.min(variable.bound().upper()).min(1.0).floor();
+        ensure!(x.is_finite() && x >= lo - INTEGRAL_TOL && x <= hi + INTEGRAL_TOL,
+            "LP value outside current residual binary domain for ID {id}");
+        if (x - x.round()).abs() <= INTEGRAL_TOL { continue; }
+        ensure!(lo != hi, "Fractional value on a fixed residual variable {id}");
+        let score = (x - 0.5).abs();
+        if best.is_none_or(|(old_id, _, old_score)|
+            score < old_score || (score == old_score && id < old_id)) {
+            best = Some((id, x, score));
+        }
+    }
+    Ok(best.map(|(id, x, _)| (id, x)))
 }
 
 // ensure LP values return assignments and choose most-fractional values of variables, breaking ties by id.
