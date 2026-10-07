@@ -881,32 +881,10 @@ fn reoptimize_with_backend<B: ReoptBackend>(
                 // Binding radii are probes, not places to spend the stage.
                 fair_share.min(2.0)
             };
+
             detail.search_seconds = requested_seconds
             .min(stage_remaining)
             .min(remaining);
-
-            // On the final candidate-width stage, use the budget policy learned from
-            // medium_02: give K=16 a short chance, then reserve real time for K=32.
-            let final_width_stage = neighborhood_attempt + 1 == config.max_attempts;
-            let requested_seconds =
-                if final_width_stage && max_changes == config.max_changes {
-                    // Spend whatever is left on the unrestricted final radius.
-                    stage_remaining
-                } else if final_width_stage
-                    && max_changes.saturating_mul(2) == config.max_changes
-                {
-                    // k = 128 when max_changes = 256, k = 16 when max_changes = 32. 
-                    3.0
-                } else if final_width_stage
-                    && max_changes.saturating_mul(4) == config.max_changes
-                    { // k=64 when max is 256
-                        3.0
-                    } else {
-                    fair_share
-                };
-            detail.search_seconds = requested_seconds
-                .min(stage_remaining)
-                .min(remaining);
             if detail.search_seconds <= 0.0 {
                 detail.termination = if remaining <= 0.0 { "time_limit" } else { "neighborhood_time_limit" }.into();
                 diagnostics.attempts.push(detail);
