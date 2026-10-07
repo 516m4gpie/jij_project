@@ -19,12 +19,6 @@ impl Deadline {
     pub(crate) fn remaining(self) -> f64 {
         (self.seconds - self.start.elapsed().as_secs_f64()).max(0.0)
     }
-    /// A child can shorten its parent's deadline, never restart or extend it.
-    /// Keep the same clock origin so passing budgets between phases adds no time.
-    pub(crate) fn capped(self, seconds: f64) -> Self {
-        Self { start: self.start,
-            seconds: self.seconds.min(self.start.elapsed().as_secs_f64() + seconds.max(0.0)) }
-    }
     pub(crate) fn check(self) -> Result<()> {
         if self.start.elapsed().as_secs_f64() >= self.seconds { Err(BudgetTimeout.into()) }
         else { Ok(()) }

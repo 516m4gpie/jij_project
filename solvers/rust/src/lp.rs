@@ -1,9 +1,9 @@
 //! Provided safe LP interface over highs-sys. No branch-and-bound algorithm here.
 use anyhow::{Result, bail, ensure};
 use highs_sys::*;
-use ommx::{Equality, Instance, Kind, Sense, VariableID, v1::State};
-use std::{collections::{BTreeMap, BTreeSet, HashMap}, ffi::c_void, ptr};
-use crate::{lifted::LiftedModel, search_budget::Deadline};
+use ommx::{Equality, Instance, Kind, Sense};
+use std::{collections::HashMap, ffi::c_void, ptr};
+use crate::{search_budget::Deadline};
 
 pub type Bounds = HashMap<u64, (f64, f64)>;
 
@@ -28,19 +28,6 @@ pub struct ResidualLpSize {
     pub source_rows_visited: usize,
 }
 
-/// Read-only, validated seed data prepared once by restricted reoptimization.
-/// Free columns and changed fixed values describe the current neighborhood;
-/// every other original variable remains at its seed value.
-pub(crate) struct ResidualSeed<'a, 'b> {
-    pub lifted: &'a LiftedModel<'b>,
-    pub state: &'a State,
-    pub activities: &'a [f64],
-    pub violated_rows: &'a [usize],
-    pub objective: f64,
-    pub costs: &'a BTreeMap<u64, f64>,
-    pub free_ids: &'a BTreeSet<u64>,
-    pub changed_fixed: &'a BTreeMap<u64, f64>,
-}
 
 /// Immutable residual matrix for one restricted neighborhood. Only the small
 /// search-local rows (e.g. the change radius) are rebuilt between attempts.
@@ -146,113 +133,6 @@ impl ResidualModel {
         model.size.fixed_columns = model.fixed_values.len();
         model.size.rows = model.row_upper.len();
         model.size.nonzeros = model.indices.len();
-        deadline.check()?;
-        Ok(model)
-    }
-
-    /// Build from sparse free-column incidence and seed row activities. No pass
-    /// over all original variables, objective terms or constraints per width.
-    /// Copying the exterior map remains linear in its size, but is cancellable.
-    pub(crate) fn from_seed(
-        instance: &Instance, fixings: &Bounds, seed: &ResidualSeed<'_, '_>,
-        tolerance: f64, deadline: Deadline,
-    ) -> Result<Self> {
-        deadline.check()?;
-        ensure!(tolerance.is_finite() && tolerance >= 0.0, "Invalid residual tolerance");
-        let rows = &seed.lifted.structure().rows;
-        ensure!(seed.activities.len() == rows.len(), "Incomplete residual seed activities");
-        let mut model = Self {
-            fixed_values: HashMap::with_capacity(fixings.len()), ids: Vec::new(), columns: HashMap::new(),
-            lower: Vec::new(), upper: Vec::new(), costs: Vec::new(), offset: seed.objective,
-            sense: if instance.sense() == Sense::Minimize {
-                OBJECTIVE_SENSE_MINIMIZE
-            } else { OBJECTIVE_SENSE_MAXIMIZE },
-            row_lower: Vec::new(), row_upper: Vec::new(), starts: vec![0],
-            indices: Vec::new(), values: Vec::new(), tolerance,
-            size: ResidualLpSize { indexed_build: true, ..Default::default() },
-        };
-        let mut work = 0;
-        for (&id, &(value, _)) in fixings {
-            deadline.poll(&mut work)?;
-            model.fixed_values.insert(id, value);
-        }
-        // row -> correction to rhs - seed_activity, sparse free-column terms.
-        let mut touched = BTreeMap::<usize, (f64, Vec<(usize, f64)>)>::new();
-        for &id in seed.free_ids {
-            deadline.poll(&mut work)?;
-            ensure!(!fixings.contains_key(&id), "Free residual column is also fixed");
-            let variable = instance.decision_variables().get(&VariableID::from(id))
-                .ok_or_else(|| anyhow::anyhow!("Unknown residual column {id}"))?;
-            let lo = variable.bound().lower().max(0.0).ceil();
-            let hi = variable.bound().upper().min(1.0).floor();
-            if lo > hi {
-                model.size.constant_infeasible = true; model.fixed_values.insert(id, 0.0);
-                continue;
-            }
-            if lo == hi {
-                // The validated binary seed already obeys this original bound.
-                ensure!(seed.state.entries[&id] == lo, "Residual seed violates a fixed original bound");
-                model.fixed_values.insert(id, lo);
-                continue;
-            }
-            let col = model.ids.len();
-            model.ids.push(id); model.columns.insert(id, col);
-            model.lower.push(lo); model.upper.push(hi);
-            let cost = seed.costs.get(&id).copied().unwrap_or(0.0);
-            model.costs.push(cost); model.offset -= cost * seed.state.entries[&id];
-            for effect in &seed.lifted.candidate_effects(id)
-                .ok_or_else(|| anyhow::anyhow!("Missing residual incidence for {id}"))?.row_effects {
-                deadline.poll(&mut work)?;
-                if effect.coefficient == 0.0 { continue; }
-                let row = touched.entry(effect.row_index).or_default();
-                row.0 += effect.coefficient * seed.state.entries[&id];
-                row.1.push((col, effect.coefficient));
-            }
-        }
-        for (&id, &value) in seed.changed_fixed {
-            deadline.poll(&mut work)?;
-            ensure!(model.fixed_values.get(&id) == Some(&value), "Inconsistent changed fixed value");
-            let delta = value - seed.state.entries[&id];
-            model.offset += seed.costs.get(&id).copied().unwrap_or(0.0) * delta;
-            for effect in &seed.lifted.candidate_effects(id)
-                .ok_or_else(|| anyhow::anyhow!("Missing residual incidence for {id}"))?.row_effects {
-                deadline.poll(&mut work)?;
-                if effect.coefficient != 0.0 {
-                    touched.entry(effect.row_index).or_default().0 -= effect.coefficient * delta;
-                }
-            }
-        }
-        ensure!(model.ids.len() + model.fixed_values.len() == instance.decision_variables().len(),
-            "Incomplete residual column partition");
-        // Untouched rows retain exactly their seed activity. Previously violated
-        // ones must not vanish just because they have no free-column incidence.
-        for &r in seed.violated_rows {
-            deadline.poll(&mut work)?;
-            if !touched.contains_key(&r) { model.size.constant_infeasible = true; }
-        }
-        model.size.source_rows_visited = touched.len();
-        for (r, (correction, terms)) in touched {
-            deadline.poll(&mut work)?;
-            let row = &rows[r];
-            let rhs = row.rhs - seed.activities[r] + correction;
-            ensure!(rhs.is_finite(), "Residual row bound overflow");
-            let equality = row.equality == Equality::EqualToZero;
-            if terms.is_empty() {
-                model.size.constant_infeasible |= if equality { rhs.abs() > tolerance } else { rhs < -tolerance };
-                continue;
-            }
-            model.row_lower.push(if equality { rhs } else { f64::NEG_INFINITY });
-            model.row_upper.push(rhs);
-            for (col, a) in terms {
-                deadline.poll(&mut work)?;
-                model.indices.push(HighsInt::try_from(col)?); model.values.push(a);
-            }
-            model.starts.push(HighsInt::try_from(model.indices.len())?);
-        }
-        ensure!(model.offset.is_finite(), "Residual objective overflow");
-        model.size.columns = model.ids.len(); model.size.fixed_columns = model.fixed_values.len();
-        model.size.rows = model.row_upper.len(); model.size.nonzeros = model.indices.len();
-        model.size.constant_rows_removed = rows.len() - model.size.rows;
         deadline.check()?;
         Ok(model)
     }

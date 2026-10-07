@@ -1,6 +1,6 @@
 // defines several supporting enums and structs for configs, stats, reporting, termination status, node structure.
 // Plain optimization uses DFS; centered restricted feasibility uses a priority queue.
-use crate::lp::{Bounds, LocalRow, LpRelaxation, LpResult, LpStatus, ResidualLpSize, ResidualModel, ResidualSeed};
+use crate::lp::{Bounds, LocalRow, LpRelaxation, LpResult, LpStatus, ResidualLpSize, ResidualModel};
 use crate::search_budget::{Deadline, timed_out};
 use anyhow::{Result, ensure};
 use ommx::{ATol, Evaluate, Instance, Kind, Sense, VariableID, v1::State};
@@ -403,67 +403,9 @@ impl<'a> RestrictedSearch<'a> {
         self.solve_internal(options, fixings, SearchGoal::FirstFeasible, Some(center))
     }
 
-    /// The reopt caller owns the neighborhood epoch: it changes whenever the
-    /// exterior changes, and stays fixed only while trying radii of that width.
-    /// Preparation is explicitly outside every radius's tree-search slice.
-    pub(crate) fn prepare_indexed(
-        &mut self, fixings: &Bounds, seed: &ResidualSeed<'_, '_>, epoch: usize, deadline: Deadline,
-    ) -> Result<ResidualLpSize> {
-        deadline.check()?;
-        if self.residual_epoch == Some(epoch) {
-            if let Some(model) = &self.residual { return Ok(model.size()); }
-        }
-        self.lp = None; self.lp_center = None;
-        self.residual = None; self.residual_epoch = None;
-        validate_root_fixings(self.instance, fixings, deadline)?;
-        let model = ResidualModel::from_seed(self.instance, fixings, seed, FEASIBILITY_TOL, deadline)?;
-        let size = model.size();
-        self.residual = Some(model); self.residual_epoch = Some(epoch);
-        Ok(size)
-    }
 
-    pub(crate) fn prepare_radius(
-        &mut self, center: &CenteredNeighborhood, epoch: usize, deadline: Deadline,
-    ) -> Result<()> {
-        deadline.check()?;
-        ensure!(self.residual_epoch == Some(epoch) && self.residual.is_some(),
-            "Radius preparation requires the current neighborhood residual");
-        center.validate(self.instance)?;
-        if self.lp_center.as_ref() != Some(center) || self.lp.is_none() {
-            self.lp = None; self.lp_center = None;
-            let lp = self.residual.as_ref().unwrap().relaxation(&[center.radius_row()], deadline)?;
-            // HiGHS model loading is not preemptible. Do not start the tree if
-            // that individual call exhausted the parent stage's deadline.
-            deadline.check()?;
-            self.lp = Some(lp); self.lp_center = Some(center.clone());
-        }
-        deadline.check()
-    }
 
-    /// No lazy construction here: an unprepared or stale cache is an error,
-    /// never a reason to spend the tree slice rebuilding the original model.
-    pub(crate) fn solve_prepared_centered(
-        &mut self, mut options: Options, fixings: &Bounds, center: &CenteredNeighborhood,
-        epoch: usize, deadline: Deadline,
-    ) -> Result<SearchReport> {
-        let start = Instant::now();
-        ensure!(options.time_limit.is_finite() && options.time_limit >= 0.0,
-            "Time limit must be finite and nonnegative");
-        ensure!(self.residual_epoch == Some(epoch) && self.residual.is_some()
-            && self.lp_center.as_ref() == Some(center) && self.lp.is_some(),
-            "Search requires the prepared neighborhood and radius");
-        options.time_limit = options.time_limit.min(deadline.remaining());
-        let residual = self.residual.as_ref().unwrap();
-        let lp = self.lp.as_mut().unwrap();
-        let mut report = search_with_guidance(self.instance, options, start, None, fixings,
-            SearchGoal::FirstFeasible, SearchScope::RootRestricted, Some(center),
-            Some(&residual.fixed_values), |bounds, remaining| {
-                deadline.check()?;
-                lp.solve(bounds, remaining.min(deadline.remaining()))
-            })?;
-        report.stats.residual_lp = lp.residual_size().or(Some(residual.size()));
-        Ok(report)
-    }
+
 
     fn solve_internal(
         &mut self, options: Options, fixings: &Bounds, goal: SearchGoal,

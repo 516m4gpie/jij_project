@@ -2,7 +2,7 @@
 //! Loading, printing, validation and saving are provided outside this file.
 use crate::classify::{self, ConstraintTag, Evidence};
 use anyhow::{Context, Result, ensure};
-use ommx::{Instance, Sense, v1::State};
+use ommx::{Instance, v1::State};
 use std::time::Instant;
 // for using json! macro to create constraint classification reports
 use serde_json::json;
@@ -292,72 +292,6 @@ let constructed = match crate::constructive::dynamic::construct_with_time_limit(
         }
     }
 }
-
-    if heuristic.is_none() {
-        if let Some(center) = reopt_seed.as_ref() {
-            let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
-
-            // Spend only part of the remaining budget here.
-            // The unrestricted global B&B still gets the rest.
-            let reopt_seconds = (remaining * 0.50).min(60.0);
-
-            if reopt_seconds > 0.0 {
-                let reopt_config = crate::restricted_reopt::RestrictedReoptConfig {
-                    time_limit: reopt_seconds,
-                    max_blocker_depth: 4,
-                    max_escape_moves: 3,
-                    max_attempts: 7,
-
-                    initial_max_blocks: 8,
-                    max_blocks: 512,
-
-                    initial_max_free_variables: 256,
-                    max_free_variables: 16_384,
-                    max_blockers_per_row: 3,
-                    planning_work_limit: 64_000_000,
-                    max_witnesses_per_block: 2,
-                    max_path_rows: 4096,
-                    allow_full_release: false,
-
-                    initial_max_changes: 2,
-                    max_changes: 512,
-                    max_radius_attempts: 10,
-                    initial_attempt_seconds: 2.0,
-                    max_attempt_seconds: 52.0,
-
-                    ..crate::restricted_reopt::RestrictedReoptConfig::default()
-                };
-                match crate::restricted_reopt::reoptimize_assignment(
-                    instance,
-                    &lifted,
-                    center.assignment(),
-                    reopt_config,
-                    seed,
-                ) {
-                    Ok(result) => {
-                        eprintln!(
-                            "RestrictedReopt: {}",
-                            result.diagnostics.to_json()
-                        );
-
-                        if let Some(state) = result.incumbent {
-                            heuristic = Some((state, "restricted_reopt"));
-                        }
-                    }
-
-                    Err(error) => {
-                        eprintln!(
-                            "RestrictedReopt: {}",
-                            json!({
-                                "termination": "unavailable",
-                                "reason": error.to_string()
-                            })
-                        );
-                    }
-                }
-            }
-        }
-    }
 
     // Improve any feasible heuristic incumbent, regardless of its source.
     // Borrow the seed so errors/unsupported cases keep the validated original.
