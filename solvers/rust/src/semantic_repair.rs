@@ -552,6 +552,33 @@ pub fn repair_with_time_limit(
     )
 }
 
+/// Re-run the same monotone semantic repair on an existing complete
+/// HeuristicState, e.g. after ejection-chain repair has changed the center.
+pub fn repair_state_with_time_limit(
+    instance: &Instance,
+    lifted: &LiftedModel<'_>,
+    state: &mut HeuristicState,
+    config: RepairConfig,
+    time_limit: f64,
+) -> Result<RepairDiagnostics> {
+    ensure!(
+        time_limit.is_finite() && time_limit >= 0.0,
+        "Repair time limit must be finite and nonnegative"
+    );
+
+    let complete = state.selected().values().all(|selected| selected.is_some());
+
+    repair_state_inner(
+        instance,
+        lifted,
+        state,
+        config,
+        complete,
+        false,
+        Some((Instant::now(), time_limit)),
+    )
+}
+
 fn repair_inner(
     instance: &Instance,
     lifted: &LiftedModel<'_>,
@@ -559,15 +586,42 @@ fn repair_inner(
     config: RepairConfig,
     budget: Option<(Instant, f64)>,
 ) -> Result<SemanticRepairResult> {
+    let ConstructedCandidate {
+        mut state,
+        diagnostics: construction_diagnostics,
+    } = candidate;
+
+    let diagnostics = repair_state_inner(
+        instance,
+        lifted,
+        &mut state,
+        config,
+        construction_diagnostics.complete,
+        construction_diagnostics.initially_feasible,
+        budget,
+    )?;
+
+    Ok(SemanticRepairResult {
+        state,
+        construction_diagnostics,
+        diagnostics,
+    })
+}
+
+fn repair_state_inner(
+    instance: &Instance,
+    lifted: &LiftedModel<'_>,
+    state: &mut HeuristicState,
+    config: RepairConfig,
+    complete: bool,
+    initially_feasible: bool,
+    budget: Option<(Instant, f64)>,
+) -> Result<RepairDiagnostics> {
     ensure!(
         instance.removed_constraints().is_empty(),
         "Semantic repair requires an untransformed model"
     );
 
-    let ConstructedCandidate {
-        mut state,
-        diagnostics: construction_diagnostics,
-    } = candidate;
     let metrics = row_metrics(lifted);
     let costs = objective_costs(instance)?;
     let objective_sign = if instance.sense() == Sense::Minimize {
@@ -578,33 +632,38 @@ fn repair_inner(
     let candidate_jobs = effective_candidate_jobs(lifted);
 
     let (initial_violated_rows, initial_total_normalized_violation) =
-        violation_summary(&state, lifted.structure(), &metrics);
+        violation_summary(state, lifted.structure(), &metrics);
+
     ensure!(
         initial_total_normalized_violation.is_finite(),
         "Initial repair violation overflow"
     );
-    let initial_objective = construction_diagnostics.objective;
+
+    let initial_objective = state.objective();
     let mut moves = Vec::new();
 
-    let mut termination = if construction_diagnostics.initially_feasible {
+    let mut termination = if initially_feasible {
         RepairTermination::AlreadyFeasible
-    } else if !construction_diagnostics.complete {
+    } else if !complete {
         RepairTermination::IncompleteConstruction
     } else {
         RepairTermination::MoveLimit
     };
 
-    if construction_diagnostics.complete && !construction_diagnostics.initially_feasible {
+    if complete && !initially_feasible {
         'repair: for iteration in 0..config.max_moves {
-            let targets = target_semantic_rows(&state, lifted, &metrics);
+            let targets = target_semantic_rows(state, lifted, &metrics);
+
             if targets.is_empty() {
-                termination = if violation_summary(&state, lifted.structure(), &metrics).0 == 0 {
-                    RepairTermination::FinalValidationFailed // final validation may upgrade this
-                } else {
-                    RepairTermination::NoSemanticViolation
-                };
+                termination =
+                    if violation_summary(state, lifted.structure(), &metrics).0 == 0 {
+                        RepairTermination::FinalValidationFailed
+                    } else {
+                        RepairTermination::NoSemanticViolation
+                    };
                 break;
             }
+
             if expired(budget) {
                 termination = RepairTermination::TimeLimit;
                 break;
@@ -612,13 +671,15 @@ fn repair_inner(
 
             let mut chosen = None;
             let mut any_alternative = false;
+
             for target_row in targets {
                 if expired(budget) {
                     termination = RepairTermination::TimeLimit;
                     break 'repair;
                 }
+
                 let (best, had_alternative) = best_repair_move(
-                    &state,
+                    state,
                     lifted,
                     &metrics,
                     &costs,
@@ -627,20 +688,24 @@ fn repair_inner(
                     &candidate_jobs,
                     budget,
                 )?;
+
                 any_alternative |= had_alternative;
+
                 if expired(budget) {
                     termination = RepairTermination::TimeLimit;
                     break 'repair;
                 }
+
                 if let Some(best) = best {
-                    // Strict total improvement over ALL affected original rows,
-                    // including generic constraints. No sideways/worsening moves.
-                    if best.score.normalized_violation_delta < -REPAIR_IMPROVEMENT_EPS {
+                    if best.score.normalized_violation_delta
+                        < -REPAIR_IMPROVEMENT_EPS
+                    {
                         chosen = Some((target_row, best));
                         break;
                     }
                 }
             }
+
             let Some((target_row, best)) = chosen else {
                 termination = if any_alternative {
                     RepairTermination::NoImprovingMove
@@ -650,34 +715,50 @@ fn repair_inner(
                 break;
             };
 
-            state.move_selection(lifted, best.job, best.from, best.to, best.objective_delta)?;
+            state.move_selection(
+                lifted,
+                best.job,
+                best.from,
+                best.to,
+                best.objective_delta,
+            )?;
+
             moves.push(AppliedRepairMove {
                 iteration,
                 target_row,
-                target_constraint_id: lifted.structure().rows[target_row].constraint_id,
+                target_constraint_id:
+                    lifted.structure().rows[target_row].constraint_id,
                 job: best.job,
                 from: best.from,
                 to: best.to,
                 target_violation_before: best.target_violation_before,
                 target_violation_after: best.target_violation_after,
-                normalized_violation_delta: best.score.normalized_violation_delta,
+                normalized_violation_delta:
+                    best.score.normalized_violation_delta,
                 newly_violated_rows: best.score.newly_violated_rows,
                 objective_damage: best.score.objective_damage,
             });
         }
     }
 
-    // One authoritative whole-model check at the end; never inside the move loop.
-    let checked = instance.evaluate(state.assignment(), ATol::new(FEASIBILITY_TOL)?)?;
+    // Authoritative original-model validation.
+    let checked =
+        instance.evaluate(state.assignment(), ATol::new(FEASIBILITY_TOL)?)?;
+
     ensure!(
         checked.objective().is_finite(),
         "Non-finite repaired objective"
     );
+
     let final_feasible = checked.feasible();
     let final_bounds_feasible = checked.feasible_decision_variables();
+
     let (final_violated_rows, final_total_normalized_violation) =
-        violation_summary(&state, lifted.structure(), &metrics);
-    let final_semantic_violations = semantic_violation_count(&state, lifted, &metrics);
+        violation_summary(state, lifted.structure(), &metrics);
+
+    let final_semantic_violations =
+        semantic_violation_count(state, lifted, &metrics);
+
     ensure!(
         final_total_normalized_violation.is_finite(),
         "Final repair violation overflow"
@@ -689,14 +770,15 @@ fn repair_inner(
         } else {
             RepairTermination::Repaired
         }
-    } else if final_violated_rows == 0 || matches!(termination, RepairTermination::AlreadyFeasible)
+    } else if final_violated_rows == 0
+        || matches!(termination, RepairTermination::AlreadyFeasible)
     {
         RepairTermination::FinalValidationFailed
     } else {
         termination
     };
 
-    let diagnostics = RepairDiagnostics {
+    Ok(RepairDiagnostics {
         termination,
         moves_applied: moves.len(),
         initial_objective,
@@ -709,12 +791,6 @@ fn repair_inner(
         final_bounds_feasible,
         final_feasible,
         moves,
-    };
-
-    Ok(SemanticRepairResult {
-        state,
-        construction_diagnostics,
-        diagnostics,
     })
 }
 

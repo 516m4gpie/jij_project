@@ -177,7 +177,7 @@ let constructed = match crate::constructive::dynamic::construct_with_time_limit(
         }
         Some(candidate) => {
             //we want to preserve candidate if repair fails, so we can do reopt on it
-            let construction_assignment = candidate.state.assignment().clone();
+            let construction_state = candidate.state.clone();
             let repair_start = Instant::now();
             let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
             let repair_seconds = (remaining * 0.05).min(1.0);
@@ -198,7 +198,7 @@ let constructed = match crate::constructive::dynamic::construct_with_time_limit(
                         // This is deliberately infeasible. It is NOT a B&B incumbent.
                         // Restricted reoptimization uses it as the fixed exterior
                         // and the center of its bounded-change neighborhood.
-                        reopt_seed = Some(repaired.state.into_assignment());
+                        reopt_seed = Some(repaired.state);
                         None
                     }
                 }
@@ -208,13 +208,90 @@ let constructed = match crate::constructive::dynamic::construct_with_time_limit(
                         json!({"termination": "unavailable", "reason": error.to_string()})
                     );
                     // Fall back to the complete constructive assignment.
-                    reopt_seed = Some(construction_assignment);
+                    reopt_seed = Some(construction_state);
                     None
                 }
             }
         }
         None => None,
     };
+    // Escape the single-job repair basin before paying for an exact neighborhood.
+    // Keep the semantic state on failure: each committed chain improves the
+    // complete center, even when this stage does not reach global feasibility.
+    if heuristic.is_none() {
+        if let Some(center) = reopt_seed.as_mut() {
+            let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
+            let chain_seconds = (remaining * 0.25).min(20.0);
+            if chain_seconds > 0.0 {
+                match crate::ejection_chain_repair::repair_with_time_limit(
+                    instance, &lifted, center,
+                    crate::ejection_chain_repair::ChainRepairConfig::default(),
+                    chain_seconds, seed,
+                ) {
+                    Ok(diagnostics) => {
+                        eprintln!("EjectionChainRepair: {}", diagnostics.to_json());
+                        if diagnostics.final_feasible {
+                            heuristic = Some((center.assignment().clone(), "ejection_chain_repair"));
+                        }
+                    }
+                    Err(error) => eprintln!("EjectionChainRepair: {}", json!({
+                        "termination": "unavailable", "reason": error.to_string()
+                    })),
+                }
+            } else {
+                eprintln!("EjectionChainRepair: {}", json!({"termination": "skipped_no_time"}));
+            }
+        }
+    }
+    // A successful chain can open new single-job improving moves.
+    // Run one cheap greedy repair pass again before paying for exact reoptimization.
+    if heuristic.is_none() {
+        if let Some(center) = reopt_seed.as_mut() {
+            let repair2_start = Instant::now();
+            let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
+            let repair2_seconds = (remaining * 0.05).min(1.0);
+
+            if repair2_seconds > 0.0 {
+                match crate::semantic_repair::repair_state_with_time_limit(
+                    instance,
+                    &lifted,
+                    center,
+                    crate::semantic_repair::RepairConfig::default(),
+                    repair2_seconds,
+                ) {
+                    Ok(diagnostics) => {
+                        let mut report = diagnostics.to_json();
+                        report["elapsed_seconds"] =
+                            json!(repair2_start.elapsed().as_secs_f64());
+
+                        eprintln!("RepairAfterChains: {}", report);
+
+                        if diagnostics.final_feasible {
+                            heuristic = Some((
+                                center.assignment().clone(),
+                                "semantic_repair_after_chains",
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "RepairAfterChains: {}",
+                            json!({
+                                "termination": "unavailable",
+                                "reason": error.to_string(),
+                                "elapsed_seconds": repair2_start.elapsed().as_secs_f64()
+                            })
+                        );
+                    }
+                }
+        } else {
+            eprintln!(
+                "RepairAfterChains: {}",
+                json!({"termination": "skipped_no_time"})
+            );
+        }
+    }
+}
 
     if heuristic.is_none() {
         if let Some(center) = reopt_seed.as_ref() {
@@ -253,7 +330,7 @@ let constructed = match crate::constructive::dynamic::construct_with_time_limit(
                 match crate::restricted_reopt::reoptimize_assignment(
                     instance,
                     &lifted,
-                    center,
+                    center.assignment(),
                     reopt_config,
                     seed,
                 ) {

@@ -7,6 +7,7 @@ pub mod lifted;
 pub mod lp;
 pub mod semantic_repair;
 pub mod semantic_local_search;
+pub mod ejection_chain_repair;
 pub mod semantics;
 pub mod restricted_reopt;
 pub(crate) mod search_budget;

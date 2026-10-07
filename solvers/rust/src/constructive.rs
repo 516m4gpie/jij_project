@@ -173,7 +173,7 @@ impl HeuristicState {
         self.move_selections(lifted, &[(job_id, from, to)], objective_delta)
     }
 
-    /// Commit one relocation or a two-job reschedule as ONE transaction.
+    /// Commit distinct-job relocations as ONE transaction (including a chain).
     /// This checks structural/arithmetic invariants, not row feasibility: repair
     /// may be infeasible, whereas local search checks the combined move first.
     pub(crate) fn move_selections(
@@ -182,9 +182,10 @@ impl HeuristicState {
         moves: &[(i64, StartCandidate, StartCandidate)],
         objective_delta: f64,
     ) -> Result<()> {
-        ensure!((1..=2).contains(&moves.len()), "Expected one or two semantic relocations");
-        ensure!(moves.len() == 1 || moves[0].0 != moves[1].0,
-            "Two-job move must involve distinct jobs");
+        ensure!(!moves.is_empty(), "Expected at least one semantic relocation");
+        let mut moved_jobs = BTreeSet::new();
+        ensure!(moves.iter().all(|movement| moved_jobs.insert(movement.0)),
+            "Semantic transaction must involve distinct jobs");
         let mut deltas = BTreeMap::<usize, f64>::new();
         for &(job_id, from, to) in moves {
             ensure!(from != to, "Semantic move must change the selected start");
