@@ -13,13 +13,14 @@ use std::{cmp::Ordering, collections::{BTreeMap, BTreeSet}, time::Instant};
 
 #[derive(Debug, Clone, Copy)]
 pub struct DynamicConfig {
-    /// Per-placement incidence cap. Lookahead covers ALL minimum-violation
-    /// candidates; if any estimate is incomplete, use cheap scores for the job.
     pub max_lookahead_entries: usize,
-    /// Counts preprocessing, sorting, updates, ranking, lookahead and completion.
     pub max_work: usize,
-    /// Reserve this fraction of both time and work for capacity-aware completion.
     pub completion_reserve_fraction: f64,
+
+    /// Deterministic cap on jobs handled by the expensive dynamic phase.
+    /// The remaining jobs are completed by the cheap tail.
+    pub max_dynamic_jobs: usize,
+    pub use_wall_clock: bool,
 }
 
 impl Default for DynamicConfig {
@@ -28,6 +29,8 @@ impl Default for DynamicConfig {
             max_lookahead_entries: 20_000,
             max_work: 500_000_000,
             completion_reserve_fraction: 0.30,
+            max_dynamic_jobs: usize::MAX,
+            use_wall_clock: true,
         }
     }
 }
@@ -110,6 +113,7 @@ struct Budget {
     dynamic_seconds: f64,
     dynamic_limit: usize,
     used: usize,
+    use_wall_clock: bool,
 }
 
 impl Budget {
@@ -122,7 +126,9 @@ impl Budget {
     fn check(&self, phase: Phase) -> Result<()> {
         let (seconds, limit) = self.caps(phase);
         if self.used >= limit { return Err(BudgetStop("work_limit").into()); }
-        if self.start.elapsed().as_secs_f64() >= seconds {
+        if self.use_wall_clock
+            && self.start.elapsed().as_secs_f64() >= seconds
+        {
             return Err(BudgetStop("time_limit").into());
         }
         Ok(())
@@ -657,7 +663,7 @@ pub fn construct_with_time_limit(
     let mut budget = Budget {
         start, seconds: time_limit, limit: config.max_work,
         dynamic_seconds: time_limit * fraction,
-        dynamic_limit: ((config.max_work as f64) * fraction) as usize, used: 0,
+        dynamic_limit: ((config.max_work as f64) * fraction) as usize, used: 0, use_wall_clock: config.use_wall_clock,
     };
     let mut diagnostics = DynamicDiagnostics {
         termination: "completed", dynamic_stop: "none", ..Default::default()
@@ -679,7 +685,12 @@ pub fn construct_with_time_limit(
         diagnostics.context_work = budget.used - work_before;
         let mut context = initialized?;
         diagnostics.context_ready = true;
+        let mut dynamic_jobs = 0usize;
+
         while let Some(priority) = context.frontier.first().copied() {
+            if dynamic_jobs >= config.max_dynamic_jobs {
+                return Err(BudgetStop("job_limit").into());
+            }
             budget.check(Phase::Dynamic)?;
             budget.tick(Phase::Dynamic)?;
             let job = priority.index;
@@ -694,6 +705,7 @@ pub fn construct_with_time_limit(
             if context.domains[job].count == 0 { diagnostics.empty_live_domain_selections += 1; }
             state.select(&jobs[job], candidate)?;
             order.push(jobs[job].choice.job);
+            dynamic_jobs += 1;
             if context.frontier.len() == 1 { break; }
             budget.check(Phase::Dynamic)?;
             context.remove_job(job, &mut budget)?;

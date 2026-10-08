@@ -125,10 +125,19 @@ pub fn solve(instance: &Instance, time_limit: f64, seed: u64) -> Result<State> {
 let construction_start = Instant::now();
 let construction_remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
 let construction_seconds = (construction_remaining * 0.10).min(5.0);
+let mut dynamic_config =
+    crate::constructive::dynamic::DynamicConfig::default();
+if lifted.jobs().len() >= 5_000 {
+    // Large-instance policy:
+    // deterministic dynamic prefix, wall clock only as an emergency cap.
+    dynamic_config.max_dynamic_jobs = usize::MAX;
+    dynamic_config.use_wall_clock = false;
+}
+
 let constructed = match crate::constructive::dynamic::construct_with_time_limit(
     instance,
     &lifted,
-    crate::constructive::dynamic::DynamicConfig::default(),
+    dynamic_config,
     construction_seconds,
 ) {
     Ok(result) => {

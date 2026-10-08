@@ -63,10 +63,10 @@ impl Default for ChainRepairConfig {
     fn default() -> Self {
         Self {
             max_chains: 128, max_attempts: 192,
-            initial_chain_jobs: 4, max_chain_jobs: 16,
+            initial_chain_jobs: 4, max_chain_jobs: 32,
             beam_width: 8, max_paths_per_anchor: 2,
             max_rows_per_node: 3, max_jobs_per_row: 8, max_targets_per_job: 3,
-            max_seed_rows: 32, max_expansions_per_attempt: 128,
+            max_seed_rows: 32, max_expansions_per_attempt: 512,
             max_seen_states: 4096, max_path_rows: 4096,
             max_cached_job_rows: 250_000,
             max_violation_excursion: 4.0, max_worsened_rows: 32,
