@@ -4,12 +4,13 @@
 use super::{
     ConstructedCandidate, HeuristicState, PreparedCandidate, PreparedJob, RowRole,
     RowRule, finish_construction, prepare_construction_with_check, sort_with_check,
+    prepare_job_choices_with_check, row_rules_with_check,
 };
-use crate::{bnb::FEASIBILITY_TOL, lifted::LiftedModel};
-use anyhow::{Result, ensure};
-use ommx::{Equality, Instance};
+use crate::{bnb::FEASIBILITY_TOL, lifted::LiftedModel, search_budget::Deadline};
+use anyhow::{Context, Result, ensure};
+use ommx::{Equality, Instance, Sense};
 use serde_json::{Value, json};
-use std::{cmp::Ordering, collections::{BTreeMap, BTreeSet}, time::Instant};
+use std::{cmp::Ordering, collections::{BTreeMap, BTreeSet, HashMap}, time::Instant};
 
 #[derive(Debug, Clone, Copy)]
 pub struct DynamicConfig {
@@ -645,6 +646,71 @@ fn complete_tail(
     Ok(())
 }
 
+/// Shared driver: the original dynamic policy and tail, for either all jobs or
+/// only released jobs. LiveContext itself does not need a subset-specific path.
+fn run_prepared(
+    jobs: &[PreparedJob<'_>], rules: &[RowRule], state: &mut HeuristicState,
+    config: DynamicConfig, budget: &mut Budget, diagnostics: &mut DynamicDiagnostics,
+    order: &mut Vec<i64>,
+) -> Result<()> {
+    // Scope is deliberate: no context survives a cancellation into completion.
+    let dynamic = (|| -> Result<()> {
+        let context_start = Instant::now();
+        let work_before = budget.used;
+        let initialized = LiveContext::new(jobs, rules, state, budget, diagnostics);
+        diagnostics.context_seconds = context_start.elapsed().as_secs_f64();
+        diagnostics.context_work = budget.used - work_before;
+        let mut context = initialized?;
+        diagnostics.context_ready = true;
+        let mut dynamic_jobs = 0usize;
+
+        while let Some(priority) = context.frontier.first().copied() {
+            if dynamic_jobs >= config.max_dynamic_jobs {
+                return Err(BudgetStop("job_limit").into());
+            }
+            budget.check(Phase::Dynamic)?;
+            budget.tick(Phase::Dynamic)?;
+            let job = priority.index;
+            let c = choose_candidate(job, jobs, &context, state, rules, config,
+                budget, diagnostics)?;
+            // A complete cheap score can survive a dynamic lookahead cutoff.
+            // Committing it requires time/work in the TOTAL budget, then any
+            // interrupted cache update exits the dynamic phase permanently.
+            budget.check(Phase::Total)?;
+            let candidate = &jobs[job].candidates[c];
+            budget.charge_commit(candidate.effects.row_effects.len())?;
+            if context.domains[job].count == 0 { diagnostics.empty_live_domain_selections += 1; }
+            state.select(&jobs[job], candidate)?;
+            order.push(jobs[job].choice.job);
+            dynamic_jobs += 1;
+            if context.frontier.len() == 1 { break; }
+            budget.check(Phase::Dynamic)?;
+            context.remove_job(job, budget)?;
+            context.refresh(candidate.effects.row_effects.iter().map(|e| e.row_index),
+                jobs, rules, state, budget, diagnostics)?;
+        }
+        Ok(())
+    })();
+
+    match dynamic {
+        Ok(()) => {}
+        Err(error) if error.downcast_ref::<BudgetStop>().is_some() => {
+            diagnostics.context_discarded = true;
+            diagnostics.dynamic_stop = error.downcast_ref::<BudgetStop>().unwrap().0;
+            diagnostics.termination = "completed_with_tail";
+            match complete_tail(jobs, rules, state, order, budget, diagnostics) {
+                Ok(()) => {}
+                Err(error) if error.downcast_ref::<BudgetStop>().is_some() => {
+                    diagnostics.termination = error.downcast_ref::<BudgetStop>().unwrap().0;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 /// Cooperative budget for ALL preparation/search/completion work. Individual
 /// allocations, atomic state commits and final OMMX validation cannot be preempted;
 /// validation time is reported separately. If preparation itself times out, no
@@ -676,60 +742,8 @@ pub fn construct_with_time_limit(
     diagnostics.preparation_seconds = start.elapsed().as_secs_f64();
     let mut order = Vec::new();
 
-    // Scope is deliberate: no context survives a cancellation into completion.
-    let dynamic = (|| -> Result<()> {
-        let context_start = Instant::now();
-        let work_before = budget.used;
-        let initialized = LiveContext::new(&jobs, &rules, &state, &mut budget, &mut diagnostics);
-        diagnostics.context_seconds = context_start.elapsed().as_secs_f64();
-        diagnostics.context_work = budget.used - work_before;
-        let mut context = initialized?;
-        diagnostics.context_ready = true;
-        let mut dynamic_jobs = 0usize;
-
-        while let Some(priority) = context.frontier.first().copied() {
-            if dynamic_jobs >= config.max_dynamic_jobs {
-                return Err(BudgetStop("job_limit").into());
-            }
-            budget.check(Phase::Dynamic)?;
-            budget.tick(Phase::Dynamic)?;
-            let job = priority.index;
-            let c = choose_candidate(job, &jobs, &context, &state, &rules, config,
-                &mut budget, &mut diagnostics)?;
-            // A complete cheap score can survive a dynamic lookahead cutoff.
-            // Committing it requires time/work in the TOTAL budget, then any
-            // interrupted cache update exits the dynamic phase permanently.
-            budget.check(Phase::Total)?;
-            let candidate = &jobs[job].candidates[c];
-            budget.charge_commit(candidate.effects.row_effects.len())?;
-            if context.domains[job].count == 0 { diagnostics.empty_live_domain_selections += 1; }
-            state.select(&jobs[job], candidate)?;
-            order.push(jobs[job].choice.job);
-            dynamic_jobs += 1;
-            if context.frontier.len() == 1 { break; }
-            budget.check(Phase::Dynamic)?;
-            context.remove_job(job, &mut budget)?;
-            context.refresh(candidate.effects.row_effects.iter().map(|e| e.row_index),
-                &jobs, &rules, &state, &mut budget, &mut diagnostics)?;
-        }
-        Ok(())
-    })();
-    match dynamic {
-        Ok(()) => {}
-        Err(error) if error.downcast_ref::<BudgetStop>().is_some() => {
-            diagnostics.context_discarded = true;
-            diagnostics.dynamic_stop = error.downcast_ref::<BudgetStop>().unwrap().0;
-            diagnostics.termination = "completed_with_tail";
-            match complete_tail(&jobs, &rules, &mut state, &mut order, &mut budget, &mut diagnostics) {
-                Ok(()) => {}
-                Err(error) if error.downcast_ref::<BudgetStop>().is_some() => {
-                    diagnostics.termination = error.downcast_ref::<BudgetStop>().unwrap().0;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(error) => return Err(error),
-    }
+    run_prepared(&jobs, &rules, &mut state, config, &mut budget,
+        &mut diagnostics, &mut order)?;
     diagnostics.work = budget.used;
     diagnostics.search_seconds = start.elapsed().as_secs_f64();
     let validation_start = Instant::now();
@@ -742,4 +756,116 @@ pub fn construct_with_time_limit(
     diagnostics.validation_seconds = validation_start.elapsed().as_secs_f64();
     diagnostics.elapsed_seconds = start.elapsed().as_secs_f64();
     Ok(DynamicResult { candidate, diagnostics })
+}
+
+/// Immutable preparation shared across a few objective-LNS attempts. No
+/// LiveContext survives an attempt; its live domains always match that exterior.
+pub(crate) struct SubsetReconstructor {
+    rules: Vec<RowRule>,
+    costs: HashMap<u64, f64>,
+    sign: f64,
+}
+
+pub(crate) struct SubsetResult {
+    /// Incomplete private states are discarded here, before any repair call.
+    pub state: Option<HeuristicState>,
+    pub diagnostics: DynamicDiagnostics,
+}
+
+impl SubsetReconstructor {
+    pub(crate) fn new(instance: &Instance, lifted: &LiftedModel<'_>, deadline: Deadline) -> Result<Self> {
+        deadline.check()?;
+        ensure!(instance.objective().as_linear().is_some() && instance.removed_constraints().is_empty(),
+            "Subset reconstruction requires the original linear model");
+        let mut work = 0;
+        let rules = row_rules_with_check(lifted, &mut || deadline.poll(&mut work))?;
+        let mut costs = HashMap::<u64, f64>::new();
+        for (id, coefficient) in instance.objective().linear_terms() {
+            deadline.poll(&mut work)?;
+            let value = costs.entry(id.into_inner()).or_default();
+            *value += coefficient.into_inner();
+            ensure!(value.is_finite(), "Non-finite reconstruction objective coefficient");
+        }
+        deadline.check()?;
+        Ok(Self { rules, costs, sign: if instance.sense() == Sense::Minimize { 1.0 } else { -1.0 } })
+    }
+
+    pub(crate) fn cost(&self, id: u64) -> f64 { self.costs.get(&id).copied().unwrap_or(0.0) }
+
+    /// The caller supplies a complete state from a validated feasible incumbent.
+    /// Only released jobs enter the existing preparation and dynamic driver.
+    /// Exterior binaries, selections, objective terms and loads stay in state.
+    pub(crate) fn reconstruct_with_time_limit(&self, lifted: &LiftedModel<'_>,
+        incumbent: &HeuristicState, released: &BTreeSet<i64>, config: DynamicConfig,
+        time_limit: f64) -> Result<SubsetResult> {
+        let start = Instant::now();
+        ensure!(time_limit.is_finite() && time_limit >= 0.0, "Invalid reconstruction time limit");
+        ensure!(config.completion_reserve_fraction.is_finite()
+            && (0.0..=1.0).contains(&config.completion_reserve_fraction), "Invalid completion reserve");
+        ensure!(!released.is_empty(), "Empty reconstruction subset");
+        let fraction = 1.0 - config.completion_reserve_fraction;
+        let mut budget = Budget { start, seconds: time_limit, limit: config.max_work,
+            dynamic_seconds: time_limit * fraction,
+            dynamic_limit: (config.max_work as f64 * fraction) as usize, used: 0,
+            use_wall_clock: config.use_wall_clock };
+        let mut diagnostics = DynamicDiagnostics { termination: "completed", dynamic_stop: "none",
+            ..DynamicDiagnostics::default() };
+        let prepared = (|| -> Result<_> {
+            budget.check(Phase::Total)?;
+            let mut choices = Vec::with_capacity(released.len());
+            for &job in released {
+                budget.tick(Phase::Total)?;
+                choices.push(lifted.jobs().get(&job).context("Unknown released job")?);
+            }
+            let jobs = prepare_job_choices_with_check(lifted, choices.into_iter(), &self.costs,
+                self.sign, &self.rules, &mut || budget.tick(Phase::Total))?;
+            // Cloning is indivisible, but its work/time belongs to this attempt.
+            budget.charge_commit(incumbent.assignment().entries.len()
+                .saturating_add(incumbent.row_activities().len()).saturating_add(incumbent.selected().len()))?;
+            let mut state = incumbent.clone();
+            budget.check(Phase::Total)?;
+            for job in &jobs {
+                budget.tick(Phase::Total)?;
+                let from = state.selected.get(&job.choice.job).copied().flatten()
+                    .context("Subset reconstruction requires a complete incumbent")?;
+                ensure!(job.domain.candidate(from.time) == Some(&from), "Invalid incumbent job start");
+                state.values.entries.insert(from.variable_id, 0.0);
+                state.selected.insert(job.choice.job, None);
+                state.objective -= self.cost(from.variable_id);
+                for effect in &lifted.candidate_effects(from.variable_id).context("Missing destruction effects")?.row_effects {
+                    budget.tick(Phase::Total)?;
+                    state.activities[effect.row_index] -= effect.coefficient;
+                    ensure!(state.activities[effect.row_index].is_finite(), "Destruction activity overflow");
+                }
+            }
+            ensure!(state.objective.is_finite(), "Destruction objective overflow");
+            budget.check(Phase::Total)?;
+            Ok((jobs, state))
+        })();
+        diagnostics.preparation_work = budget.used;
+        diagnostics.preparation_seconds = start.elapsed().as_secs_f64();
+        let (jobs, mut state) = match prepared {
+            Ok(value) => value,
+            Err(error) if error.downcast_ref::<BudgetStop>().is_some() => {
+                diagnostics.dynamic_stop = error.downcast_ref::<BudgetStop>().unwrap().0;
+                diagnostics.termination = "preparation_cutoff";
+                diagnostics.work = budget.used;
+                diagnostics.elapsed_seconds = start.elapsed().as_secs_f64();
+                return Ok(SubsetResult { state: None, diagnostics });
+            }
+            Err(error) => return Err(error),
+        };
+        let mut order = Vec::new();
+        run_prepared(&jobs, &self.rules, &mut state, config, &mut budget, &mut diagnostics, &mut order)?;
+        let complete = released.iter().all(|job| state.selected[job].is_some());
+        if !complete && matches!(diagnostics.termination, "completed" | "completed_with_tail") {
+            diagnostics.termination = "incomplete_subset";
+        }
+        diagnostics.work = budget.used;
+        diagnostics.search_seconds = start.elapsed().as_secs_f64();
+        diagnostics.elapsed_seconds = start.elapsed().as_secs_f64();
+        // Original-model validation belongs to LNS after its existing repair
+        // pipeline. Construction diagnostics are not a feasibility certificate.
+        Ok(SubsetResult { state: complete.then_some(state), diagnostics })
+    }
 }

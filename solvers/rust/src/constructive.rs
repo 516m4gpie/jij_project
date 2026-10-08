@@ -409,8 +409,26 @@ fn prepare_jobs_with_check<'a>(
     lifted: &'a LiftedModel<'_>, costs: &HashMap<u64, f64>, sign: f64,
     rules: &[RowRule], check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<PreparedJob<'a>>> {
-    let mut jobs = Vec::with_capacity(lifted.jobs().len());
-    for choice in lifted.jobs().values() {
+    prepare_job_choices_with_check(
+        lifted,
+        lifted.jobs().values(),
+        costs,
+        sign,
+        rules,
+        check,
+    )
+}
+
+fn prepare_job_choices_with_check<'a>(
+    lifted: &'a LiftedModel<'_>,
+    choices: impl ExactSizeIterator<Item = &'a JobChoice>,
+    costs: &HashMap<u64, f64>,
+    sign: f64,
+    rules: &[RowRule],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<PreparedJob<'a>>> {
+    let mut jobs = Vec::with_capacity(choices.len());
+    for choice in choices {
         check()?;
         let owner = lifted
             .choice_group_for_job(choice.job)

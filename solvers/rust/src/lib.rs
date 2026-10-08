@@ -8,6 +8,7 @@ pub mod lp;
 pub mod semantic_repair;
 pub mod semantic_local_search;
 pub mod ejection_chain_repair;
+pub mod destroy_and_repair;
 pub mod semantics;
 pub(crate) mod search_budget;
 pub mod solver;

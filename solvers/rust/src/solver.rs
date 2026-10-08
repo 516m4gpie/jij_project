@@ -338,6 +338,36 @@ let constructed = match crate::constructive::dynamic::construct_with_time_limit(
         eprintln!("LocalSearch: {}", json!({"termination": "skipped_no_feasible_incumbent"}));
     }
 
+    // Objective LNS escapes the cheap local optimum before the B&B warm start.
+    // Its returned assignment is always the validated input or a feasible
+    // objective improvement. Infeasible reconstruction/repair trials stay private.
+    if let Some((incumbent, source)) = heuristic.as_mut() {
+        let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
+        let destroy_seconds = (remaining * 0.20).min(30.0);
+        if destroy_seconds > 0.0 {
+            match crate::destroy_and_repair::improve_with_time_limit(
+                instance, &lifted, incumbent,
+                crate::destroy_and_repair::DestroyRepairConfig::default(),
+                destroy_seconds, seed,
+            ) {
+                Ok(result) => {
+                    eprintln!("DestroyAndRepair: {}", result.diagnostics.to_json());
+                    if result.diagnostics.accepted_trials > 0 {
+                        *incumbent = result.incumbent;
+                        *source = "destroy_and_repair";
+                    }
+                }
+                Err(error) => eprintln!("DestroyAndRepair: {}", json!({
+                    "termination": "unavailable", "reason": error.to_string()
+                })),
+            }
+        } else {
+            eprintln!("DestroyAndRepair: {}", json!({"termination": "skipped_no_time"}));
+        }
+    } else {
+        eprintln!("DestroyAndRepair: {}", json!({"termination": "skipped_no_feasible_incumbent"}));
+    }
+
     // time used for classification and support infrastructure is counted against the overall time
     let remaining = (time_limit - start.elapsed().as_secs_f64()).max(0.0);
     // Only original-model-validated feasible candidates become B&B incumbents.
