@@ -13,3 +13,11 @@ pub mod semantics;
 pub(crate) mod search_budget;
 pub mod solver;
 pub use solver::solve;
+
+#[cfg(test)]
+#[path = "solver_tests/common.rs"]
+mod test_support;
+
+#[cfg(test)]
+#[path = "solver_tests/pipeline_test.rs"]
+mod pipeline_tests;
