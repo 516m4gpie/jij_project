@@ -1,0 +1,199 @@
+# Paste this entire block in bash/WSL from the maintenance_candidate repository root.
+# Runs every instance in dataset_manifest.json at 60, 180 and 600 seconds, seed 23.
+# If no dataset manifest exists, uses artifacts/*.ommx. No existing runs are overwritten.
+python3 - <<'PY'
+import csv
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+root = Path.cwd().resolve()
+manifest = root / 'solvers/rust/Cargo.toml'
+if not manifest.is_file():
+    raise SystemExit('Run this block from the repository root (containing solvers/rust/Cargo.toml).')
+dataset = root / 'dataset_manifest.json'
+if dataset.is_file():
+    records = json.loads(dataset.read_text())['instances']
+    instances = [(str(x['name']), (root / x['artifact']).resolve()) for x in records]
+else:
+    instances = [(p.stem, p.resolve()) for p in sorted((root / 'artifacts').glob('*.ommx'))]
+if not instances:
+    raise SystemExit('No test instances found. Expected dataset_manifest.json or artifacts/*.ommx.')
+seen = set()
+for name, path in instances:
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', name) or name in seen:
+        raise SystemExit(f'Unsafe or duplicate instance name: {name!r}')
+    seen.add(name)
+    if not path.is_file() or path.suffix != '.ommx':
+        raise SystemExit(f'Missing input artifact: {path}')
+
+stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')
+batch = root / 'runs' / f'benchmark_seed23_{stamp}'
+batch.mkdir(parents=True, exist_ok=False)
+env = dict(os.environ, RUST_BACKTRACE='full')
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2) + '\n')
+
+def digest(path):
+    value = hashlib.sha256()
+    with path.open('rb') as f:
+        for block in iter(lambda: f.read(1024 * 1024), b''):
+            value.update(block)
+    return value.hexdigest()
+
+def capture(command, folder):
+    """Stream both pipes into separate logs and a combined log; bound memory usage."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'command.txt').write_text(shlex.join(command) + '\n')
+    started = time.monotonic()
+    metadata = {'command': command, 'cwd': str(root), 'status': 'running',
+                'started_utc': dt.datetime.now(dt.timezone.utc).isoformat()}
+    write_json(folder / 'run.json', metadata)
+    with (folder / 'stdout.log').open('wb') as out, (folder / 'stderr.log').open('wb') as err, \
+            (folder / 'combined.log').open('wb') as combined, selectors.DefaultSelector() as selector:
+        process = None
+        interrupted = False
+        try:
+            process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            selector.register(process.stdout, selectors.EVENT_READ, out)
+            selector.register(process.stderr, selectors.EVENT_READ, err)
+            while selector.get_map():
+                for key, _ in selector.select(timeout=0.5):
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                    if chunk:
+                        key.data.write(chunk)
+                        key.data.flush()
+                        combined.write(chunk)
+                        combined.flush()
+                    else:
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+            metadata['exit_code'] = process.wait()
+            metadata['status'] = 'finished' if process.returncode == 0 else 'failed'
+        except KeyboardInterrupt:
+            interrupted = True
+            metadata['status'] = 'interrupted'
+        except OSError as exc:
+            metadata.update(status='launch_failed', error=str(exc), exit_code=127)
+        finally:
+            if process is not None and process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+            if process is not None:
+                metadata['exit_code'] = process.returncode
+            metadata['wall_seconds'] = time.monotonic() - started
+            write_json(folder / 'run.json', metadata)
+        if interrupted:
+            raise KeyboardInterrupt
+    return metadata
+
+# Keep build diagnostics and enough provenance to identify the exact executable.
+for command, filename in [(['git', 'rev-parse', 'HEAD'], 'git_commit.txt'),
+                           (['git', 'status', '--short'], 'git_status.txt'),
+                           (['git', 'diff', 'HEAD', '--', 'solvers/rust'], 'source_diff.patch'),
+                           (['rustc', '--version', '--verbose'], 'rustc_version.txt'),
+                           (['cargo', '--version'], 'cargo_version.txt')]:
+    try:
+        result = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        (batch / filename).write_bytes(result.stdout)
+    except OSError as exc:
+        (batch / filename).write_text(str(exc) + '\n')
+write_json(batch / 'plan.json', {'seed': 23, 'seconds': [60, 180, 600],
+    'RUST_BACKTRACE': 'full', 'instances': [{'name': n, 'path': str(p), 'sha256': digest(p)} for n, p in instances]})
+print(f'Logs: {batch}', flush=True)
+print('Building release executable once...', flush=True)
+build = capture(['cargo', 'build', '--release', '--locked', '--manifest-path', str(manifest),
+                 '--bin', 'maintenance-starter', '--message-format=json-render-diagnostics'], batch / 'build')
+if build['exit_code'] != 0:
+    raise SystemExit(f'Build failed; see {batch / "build/stderr.log"}')
+executables = []
+for line in (batch / 'build/stdout.log').read_text(errors='replace').splitlines():
+    try:
+        event = json.loads(line)
+    except ValueError:
+        continue
+    if (event.get('reason') == 'compiler-artifact' and event.get('target', {}).get('name') == 'maintenance-starter'
+            and event.get('executable')):
+        executables.append(Path(event['executable']).resolve())
+if not executables or not executables[-1].is_file():
+    raise SystemExit('Cargo did not report a runnable maintenance-starter binary; inspect build/stdout.log.')
+binary = executables[-1]
+write_json(batch / 'binary.json', {'path': str(binary), 'sha256': digest(binary)})
+gnu_time = False
+if Path('/usr/bin/time').is_file():
+    probe = subprocess.run(['/usr/bin/time', '--version'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    gnu_time = b'GNU' in probe.stdout
+
+fields = ['instance', 'seed', 'seconds', 'exit_code', 'wall_seconds', 'status',
+          'feasible', 'objective', 'violated_constraints', 'search_seconds', 'end_to_end_seconds',
+          'process_peak_rss_mib', 'folder']
+failed = 0
+print(f'{len(instances) * 3} sequential runs; sum of solver budgets = {len(instances) * 14} minutes.', flush=True)
+try:
+    with (batch / 'summary.csv').open('w', newline='') as summary:
+        writer = csv.DictWriter(summary, fieldnames=fields)
+        writer.writeheader()
+        summary.flush()
+        for seconds in (60, 180, 600):
+            for name, input_path in instances:
+                folder = batch / f'{name}__seed23__{seconds}s'
+                folder.mkdir()
+                command = [str(binary), str(input_path), '--output', str(folder / 'result.ommx'),
+                           '--time-limit', str(seconds), '--seed', '23']
+                if gnu_time:
+                    command = ['/usr/bin/time', '-v', '-o', str(folder / 'resource_usage.txt')] + command
+                print(f'Running {name}, seed 23, {seconds}s...', flush=True)
+                run = capture(command, folder)
+                # Extract every existing structured stage report; retain the raw logs too.
+                stages = {}
+                with (folder / 'stages.jsonl').open('w') as events:
+                    for line in (folder / 'stderr.log').read_text(errors='replace').splitlines():
+                        match = re.match(r'^([A-Za-z][A-Za-z0-9_]*):\s*(\{.*\})\s*$', line)
+                        if not match:
+                            continue
+                        try:
+                            report = json.loads(match[2])
+                        except ValueError:
+                            continue
+                        stages.setdefault(match[1], []).append(report)
+                        events.write(json.dumps({'stage': match[1], 'report': report}) + '\n')
+                (folder / 'stages').mkdir()
+                for stage, reports in stages.items():
+                    write_json(folder / 'stages' / f'{stage}.json', reports[0] if len(reports) == 1 else reports)
+                result = {}
+                result_path = folder / 'result.json'
+                if result_path.is_file():
+                    try:
+                        result = json.loads(result_path.read_text())
+                    except ValueError as exc:
+                        (folder / 'summary_parse_error.txt').write_text(str(exc) + '\n')
+                row = {key: result.get(key, '') for key in fields}
+                status = result.get('status', 'missing_result_summary') if run['exit_code'] == 0 else 'process_failed'
+                row.update(instance=name, seed=23, seconds=seconds, exit_code=run['exit_code'],
+                           wall_seconds=run['wall_seconds'], status=status, folder=str(folder))
+                writer.writerow(row)
+                summary.flush()
+                if run['exit_code'] != 0 or result.get('feasible') is not True:
+                    failed += 1
+                print(f'  {status}; objective={result.get("objective", "n/a")}; logs saved.', flush=True)
+except KeyboardInterrupt:
+    print(f'\nStopped. Completed rows and current partial logs are preserved in {batch}', file=sys.stderr)
+    raise SystemExit(130)
+print(f'Done. {failed} runs failed or produced no feasible summary. Summary: {batch / "summary.csv"}')
+raise SystemExit(1 if failed else 0)
+PY
