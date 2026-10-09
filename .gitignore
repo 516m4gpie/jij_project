@@ -19,3 +19,11 @@ target/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Windows download metadata
+*:Zone.Identifier
+
+# Local credentials and secrets
+.env
+.env.*
+!.env.example
