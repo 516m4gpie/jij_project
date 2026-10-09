@@ -1,0 +1,18 @@
+{
+  "end_to_end_seconds": 124.466016757,
+  "feasible": true,
+  "input_artifact": "large_02.ommx",
+  "input_sha256": "2bdef620e62be8c3b158133bff03db265591ca191dbdf50284a78077fe388a35",
+  "objective": 758741.0,
+  "ommx_sdk": "rust 2.6.1",
+  "process_peak_rss_mib": 2095.9609375,
+  "result_artifact": "large_02_destroy_repair.ommx",
+  "search_seconds": 120.239928157,
+  "seed": 23,
+  "solver": "maintenance-template/rust",
+  "state_file": "large_02_destroy_repair.state.pb",
+  "status": "feasible",
+  "time_limit_seconds": 120.0,
+  "violated_constraints": 0,
+  "violation_examples": []
+}

@@ -1,0 +1,18 @@
+{
+  "end_to_end_seconds": 0.012739308,
+  "feasible": true,
+  "input_artifact": "small_02.ommx",
+  "input_sha256": "e64643fc9e175d23cf9f2fca5e0bdeee948ba3028c3c9e246322feb6cc7aeb39",
+  "objective": 498.0,
+  "ommx_sdk": "rust 2.6.1",
+  "process_peak_rss_mib": 53.046875,
+  "result_artifact": "small_02_bnb.ommx",
+  "search_seconds": 0.003618683,
+  "seed": 23,
+  "solver": "maintenance-template/rust",
+  "state_file": "small_02_bnb.state.pb",
+  "status": "feasible",
+  "time_limit_seconds": 120.0,
+  "violated_constraints": 0,
+  "violation_examples": []
+}

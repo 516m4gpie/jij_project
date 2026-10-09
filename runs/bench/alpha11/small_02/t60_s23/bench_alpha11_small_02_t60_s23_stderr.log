@@ -1,0 +1,48 @@
+
+Model: small_02.ommx
+Variables: 75 (binary: 75)
+Constraints: 110 (equalities: 23, inequalities: 87)
+Variable examples (original IDs and bounds):
+  x[0,0]: id=0, bounds=[0, 1]
+  x[0,1]: id=1, bounds=[0, 1]
+  x[0,2]: id=2, bounds=[0, 1]
+  x[0,3]: id=3, bounds=[0, 1]
+  x[0,4]: id=4, bounds=[0, 1]
+Objective: minimize
+  Expression preview: 0 +47*x[13,4] +27*x[7,1] +46*x[1,2] +59*x[13,0] +31*x[6,2] +46*x[0,3] ... [61 terms omitted]
+  Linear terms: 67; constant: 0
+Constraint families (one equation preview per family):
+  completion_deadline: 7 rows
+    completion_deadline[3,2] (id=0): 0 +1*x[3,2] == 0
+  contractor_site_entry: 5 rows
+    contractor_site_entry[0,0,0] (id=7): -6 +1*x[1,0] +1*x[14,0] +1*x[13,0] +1*x[0,0] +1*x[7,0] +1*x[9,0] ... [9 terms omitted] <= 0
+  crew_capacity: 25 rows
+    crew_capacity[0,0] (id=12): -1 +1*x[1,0] +1*x[3,0] +1*x[2,0] <= 0
+  cumulative_parts_stock: 20 rows
+    cumulative_parts_stock[0,0] (id=37): -4 +1*x[1,0] <= 0
+  delayed_acceptance_review: 7 rows
+    delayed_acceptance_review[0,1] (id=58): -9 +2*x[1,0] +2*x[4,0] +2*x[11,0] +1*x[13,0] +2*x[0,0] +1*x[7,0] ... [6 terms omitted] <= 0
+  line_capacity: 25 rows
+    line_capacity[0,0] (id=64): -1 +1*x[13,0] +1*x[7,0] +1*x[10,0] <= 0
+  one_start_per_order: 15 rows
+    one_start_per_order[0] (id=89): -1 +1*x[0,4] +1*x[0,1] +1*x[0,0] +1*x[0,3] +1*x[0,2] == 0
+  regional_outage: 5 rows
+    regional_outage[0,0] (id=104): -13 +1*x[1,0] +3*x[14,0] +3*x[13,0] +2*x[0,0] +1*x[7,0] +3*x[9,0] ... [9 terms omitted] <= 0
+  release_date: 1 rows
+    release_date[5,0] (id=109): 0 +1*x[5,0] == 0
+Previews show at most 6 terms per expression. solve() receives every term.
+Calling your solve() function in solvers/rust/src/solver.rs ...
+Classification: {"at_most_one":50,"elapsed_seconds":0.000292154,"exactly_one":15,"exactly_one_groups_disjoint":true,"exactly_one_variables":75,"families":{"assignment":15,"completion_deadline":7,"contractor_site_entry":5,"crew_capacity":25,"cumulative_parts_stock":20,"delayed_acceptance_review":6,"line_capacity":25,"regional_outage":5,"release_date":1,"unknown":1},"fixed_zero":8,"generic":1,"job_start_variables":75,"metadata_rejections":1,"named_structure":109,"rejection_examples":[{"constraint_id":57,"name":"delayed_acceptance_review","reason":"empty row has no variable evidence"}],"rows":110,"structural_fallback":0,"unknown":1,"weighted_capacity":86}
+Lifted: {"bounds_candidates":75,"capacity_views":86,"choice_groups":15,"conflict_groups":50,"cumulative_checkpoints":20,"cumulative_resources":4,"effective_candidates":67,"empty_job_domains":0,"forbidden_starts":8,"forced_jobs":0,"jobs":15,"resource_slots":66,"skipped_groups":0,"unlifted_variables":0}
+DynamicConstruction: {"budget_completion_jobs":0,"candidates_filtered":22,"candidates_scored":45,"completion_candidates_scored":0,"completion_dead_ends":0,"context_discarded":false,"context_ready":true,"context_seconds":0.000189838,"context_work":4685,"dynamic_stop":"none","elapsed_seconds":0.000948985,"empty_live_domain_selections":0,"lookahead_candidates":45,"lookahead_entries":620,"lookahead_truncated_jobs":0,"policy":"dynamic_lifted","preparation_seconds":0.000067896,"preparation_work":2095,"priority_refreshes":119,"search_seconds":0.000414,"termination":"completed","validation_seconds":0.000534777,"work":15820}
+Construction: {"bounds_feasible":true,"candidates_scored":45,"complete":true,"conflict_groups_violated":0,"cumulative_resources_violated":0,"elapsed_seconds":0.00104601,"feasibility_tolerance":1e-6,"fixed_zero_candidates_excluded":8,"generic_choice_groups":0,"initially_feasible":true,"jobs_assigned":15,"jobs_total":15,"max_violation":0.0,"objective":660.0,"total_normalized_violation":0.0,"total_violation":0.0,"unassigned_jobs":[],"unlifted_variables":0,"violated_rows":0,"violation_families":{}}
+Repair: {"moves_applied":0,"termination":"already_feasible"}
+LocalSearch: {"accepted_single_moves":8,"accepted_two_job_moves":3,"candidate_moves_checked":729,"elapsed_seconds":0.004533778,"final_objective":518.0,"initial_objective":660.0,"input_source":"construction","message":null,"termination":"local_optimum"}
+Search: {"algorithm":"binary_lp_bnb_b0","best_bound":498.0,"bound_direction":"lower","bound_provenance":"optimal LP relaxations over the search frontier in bound_scope","bound_scope":"original_model","branches":0,"center_blocks":0,"custom_propagation":false,"deterministic":true,"elapsed_seconds":0.002395896,"feasibility_tolerance":1e-6,"feasible":true,"first_feasible_seconds":0.000324365,"incumbent_changes":null,"incumbent_updates":2,"integrality_tolerance":1e-7,"lp_seconds":0.001473747,"lp_solves":1,"max_depth":0,"message":null,"node_selection":"depth_first","nodes":1,"objective":498.0,"objective_absolute_tolerance":1e-6,"objective_relative_tolerance":1e-9,"peak_open_nodes":1,"pruned_bound":0,"pruned_infeasible":0,"pruned_radius":0,"radius_keep_fixings":0,"relative_gap":0.0,"residual_build_seconds":0.0,"residual_lp":null,"root_fixed_variables":0,"search_goal":"optimize","seed":23,"semantic_branches":0,"semantic_radius":null,"setup_seconds":0.00001515,"termination":"optimal_within_tolerances","unresolved_nodes":0,"validation_seconds":0.000831811,"warm_start_accepted":true}
+Result: {"feasible":true,"objective":498.0,"source":"bnb"}
+
+Result (evaluated by OMMX):
+  Feasible: true
+  Objective: 498.0
+  Violated constraints: 0
+  Saved Solution: bench_alpha11_small_02_t60_s23_result.ommx

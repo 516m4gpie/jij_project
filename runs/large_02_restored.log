@@ -1,0 +1,69 @@
+
+Model: large_02.ommx
+Variables: 302400 (binary: 302400)
+Constraints: 221672 (equalities: 60418, inequalities: 161254)
+Variable examples (original IDs and bounds):
+  x[0,0]: id=0, bounds=[0, 1]
+  x[0,1]: id=1, bounds=[0, 1]
+  x[0,2]: id=2, bounds=[0, 1]
+  x[0,3]: id=3, bounds=[0, 1]
+  x[0,4]: id=4, bounds=[0, 1]
+Objective: minimize
+  Expression preview: 0 +71*x[2639,0] +95*x[11624,23] +81*x[1549,9] +53*x[3001,5] +96*x[7366,4] +69*x[11307,14] ... [256037 terms omitted]
+  Linear terms: 256043; constant: 0
+Constraint families (one equation preview per family):
+  completion_deadline: 20023 rows
+    completion_deadline[1,15] (id=0): 0 +1*x[1,15] == 0
+  contractor_site_entry: 124608 rows
+    contractor_site_entry[0,0,0] (id=20023): -2 +1*x[7272,0] +1*x[7319,0] +1*x[3340,0] <= 0
+  crew_capacity: 16800 rows
+    crew_capacity[0,0] (id=144631): -1 +1*x[4745,0] +1*x[8734,0] +1*x[9952,0] +1*x[7635,0] +1*x[3410,0] +1*x[9605,0] ... [12 terms omitted] <= 0
+  cumulative_parts_stock: 96 rows
+    cumulative_parts_stock[0,0] (id=161431): -529 +1*x[332,0] +1*x[21,0] +3*x[1606,0] +2*x[3587,0] +1*x[11378,0] +2*x[5496,0] ... [3171 terms omitted] <= 0
+  delayed_acceptance_review: 1534 rows
+    delayed_acceptance_review[0,1] (id=161528): -13 +2*x[2660,0] +1*x[11319,0] +2*x[10525,0] +2*x[7365,0] +2*x[5636,0] +1*x[11186,0] ... [134 terms omitted] <= 0
+  line_capacity: 16800 rows
+    line_capacity[0,0] (id=163061): -1 +1*x[1190,0] +1*x[7859,0] +1*x[11319,0] +1*x[6830,0] +1*x[9340,0] +1*x[1775,0] ... [12 terms omitted] <= 0
+  one_start_per_order: 12600 rows
+    one_start_per_order[0] (id=179861): -1 +1*x[0,5] +1*x[0,4] +1*x[0,7] +1*x[0,6] +1*x[0,1] +1*x[0,0] ... [18 terms omitted] == 0
+  regional_outage: 1416 rows
+    regional_outage[0,0] (id=192461): -37 +4*x[1190,0] +4*x[7345,0] +3*x[2660,0] +4*x[9515,0] +1*x[5036,0] +3*x[7365,0] ... [210 terms omitted] <= 0
+  release_date: 16145 rows
+    release_date[3,0] (id=193877): 0 +1*x[3,0] == 0
+  start_blackout: 11650 rows
+    start_blackout[1,21] (id=210022): 0 +1*x[1,21] == 0
+Previews show at most 6 terms per expression. solve() receives every term.
+Calling your solve() function in solvers/rust/src/solver.rs ...
+Classification: {"at_most_one":33600,"elapsed_seconds":2.0447712,"exactly_one":12600,"exactly_one_groups_disjoint":true,"exactly_one_variables":302400,"families":{"assignment":12600,"completion_deadline":20023,"contractor_site_entry":113064,"crew_capacity":16800,"cumulative_parts_stock":96,"delayed_acceptance_review":1475,"line_capacity":16800,"regional_outage":1416,"release_date":16145,"start_blackout":11650,"unknown":11603},"fixed_zero":51586,"generic":11603,"job_start_variables":302400,"metadata_rejections":11603,"named_structure":210069,"rejection_examples":[{"constraint_id":20095,"name":"contractor_site_entry","reason":"empty row has no variable evidence"},{"constraint_id":20096,"name":"contractor_site_entry","reason":"empty row has no variable evidence"},{"constraint_id":20097,"name":"contractor_site_entry","reason":"empty row has no variable evidence"}],"rows":221672,"structural_fallback":0,"unknown":11603,"weighted_capacity":149651}
+Lifted: {"bounds_candidates":302400,"capacity_views":149651,"choice_groups":12600,"conflict_groups":33600,"cumulative_checkpoints":96,"cumulative_resources":4,"effective_candidates":256043,"empty_job_domains":0,"forbidden_starts":46357,"forced_jobs":30,"jobs":12600,"resource_slots":149555,"skipped_groups":0,"unlifted_variables":0}
+DynamicConstruction: {"budget_completion_jobs":12025,"candidates_filtered":13998,"candidates_scored":3087,"completion_candidates_scored":252734,"completion_dead_ends":81,"context_discarded":true,"context_ready":true,"context_seconds":0.910547038,"context_work":67829073,"dynamic_stop":"work_limit","elapsed_seconds":8.001384163,"empty_live_domain_selections":0,"lookahead_candidates":3087,"lookahead_entries":151724,"lookahead_truncated_jobs":0,"policy":"dynamic_lifted","preparation_seconds":0.266483215,"preparation_work":12883181,"priority_refreshes":1862149,"search_seconds":6.473704526,"termination":"completed_with_tail","validation_seconds":1.527679102,"work":355405539}
+Construction: {"bounds_feasible":true,"candidates_scored":255821,"complete":true,"conflict_groups_violated":5,"cumulative_resources_violated":0,"elapsed_seconds":8.002392952,"feasibility_tolerance":1e-6,"fixed_zero_candidates_excluded":46357,"generic_choice_groups":0,"initially_feasible":false,"jobs_assigned":12600,"jobs_total":12600,"max_violation":6.0,"objective":760953.0,"total_normalized_violation":15.519610287373451,"total_violation":131.0,"unassigned_jobs":[],"unlifted_variables":0,"violated_rows":82,"violation_families":{"crew_capacity":3,"delayed_acceptance_review":16,"line_capacity":2,"regional_outage":61}}
+Repair: {"elapsed_seconds":1.6582343179999999,"final_bounds_feasible":true,"final_feasible":false,"final_objective":760002.0,"final_semantic_violations":13,"final_total_normalized_violation":1.7816239316239317,"final_violated_rows":13,"initial_objective":760953.0,"initial_total_normalized_violation":15.519610287373451,"initial_violated_rows":82,"moves_applied":95,"termination":"no_improving_move"}
+EjectionChainRepair: {"accepted_chains":16,"accepted_multi_job_chains":15,"attempts":36,"candidates_scored":204422,"contribution_cache_entries":14782,"contribution_cache_hits":2590,"contribution_cache_misses":87,"contribution_cache_rows":87,"contribution_cache_terms_scanned":17604,"deepest_path":32,"depth_cap_reached":35,"discovery_calls":2677,"discovery_jobs_checked":476061,"discovery_seconds":0.017361817000000036,"discovery_work":4721915,"duplicate_states":1430,"elapsed_seconds":1.73144745,"expansion_limit_hits":0,"final_feasible":true,"final_normalized_violation":0.0,"final_objective":759176.0,"final_violated_rows":0,"improving_nodes_expanded":81,"improving_paths_saved":50,"initial_normalized_violation":1.7816239316239317,"initial_objective":760002.0,"initial_violated_rows":13,"longest_accepted_chain":22,"moved_jobs":82,"nodes_expanded":1898,"paths_pruned":24639,"policy":"bounded_propagating_chains","search_seconds":0.238742838,"seen_limit_hits":0,"setup_seconds":0.065327595,"setup_work":6434933,"termination":"repaired","validation_error":null,"validation_seconds":1.427376469,"work":23067362}
+LocalSearch: {"accepted_single_moves":2,"accepted_two_job_moves":0,"candidate_moves_checked":486886,"elapsed_seconds":4.727445919,"final_objective":759008.0,"initial_objective":759176.0,"input_source":"ejection_chain_repair","message":null,"termination":"time_limit"}
+Search: {"algorithm":"binary_lp_bnb_b0","best_bound":null,"bound_direction":"lower","bound_provenance":"optimal LP relaxations over the search frontier in bound_scope","bound_scope":"original_model","branches":0,"center_blocks":0,"custom_propagation":false,"deterministic":true,"elapsed_seconds":40.878219709,"feasibility_tolerance":1e-6,"feasible":true,"first_feasible_seconds":1.4464297,"incumbent_changes":null,"incumbent_updates":1,"integrality_tolerance":1e-7,"lp_seconds":39.431786997,"lp_solves":1,"max_depth":0,"message":"Unresolved LP status: Limit","node_selection":"depth_first","nodes":1,"objective":759008.0,"objective_absolute_tolerance":1e-6,"objective_relative_tolerance":1e-9,"peak_open_nodes":1,"pruned_bound":0,"pruned_infeasible":0,"pruned_radius":0,"radius_keep_fixings":0,"relative_gap":null,"residual_build_seconds":0.0,"residual_lp":null,"root_fixed_variables":0,"search_goal":"optimize","seed":23,"semantic_branches":0,"semantic_radius":null,"setup_seconds":0.036105076,"termination":"lp_limit","unresolved_nodes":1,"validation_seconds":1.409481531,"warm_start_accepted":true}
+Result: {"feasible":true,"objective":759008.0,"source":"semantic_local_search"}
+
+Result (evaluated by OMMX):
+  Feasible: true
+  Objective: 759008.0
+  Violated constraints: 0
+  Saved Solution: large_02_restored.ommx
+{
+  "end_to_end_seconds": 64.664703481,
+  "feasible": true,
+  "input_artifact": "large_02.ommx",
+  "input_sha256": "2bdef620e62be8c3b158133bff03db265591ca191dbdf50284a78077fe388a35",
+  "objective": 759008.0,
+  "ommx_sdk": "rust 2.6.1",
+  "process_peak_rss_mib": 2095.75390625,
+  "result_artifact": "large_02_restored.ommx",
+  "search_seconds": 60.252470496,
+  "seed": 23,
+  "solver": "maintenance-template/rust",
+  "state_file": "large_02_restored.state.pb",
+  "status": "feasible",
+  "time_limit_seconds": 60.0,
+  "violated_constraints": 0,
+  "violation_examples": []
+}

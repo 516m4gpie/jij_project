@@ -1,0 +1,44 @@
+
+Model: small_01.ommx
+Variables: 24 (binary: 24)
+Constraints: 60 (equalities: 6, inequalities: 54)
+Variable examples (original IDs and bounds):
+  x[0,0]: id=0, bounds=[0, 1]
+  x[0,1]: id=1, bounds=[0, 1]
+  x[0,2]: id=2, bounds=[0, 1]
+  x[0,3]: id=3, bounds=[0, 1]
+  x[1,0]: id=4, bounds=[0, 1]
+Objective: minimize
+  Expression preview: 0 +21*x[1,1] +49*x[1,0] +36*x[1,3] +48*x[1,2] +47*x[0,1] +52*x[0,0] ... [18 terms omitted]
+  Linear terms: 24; constant: 0
+Constraint families (one equation preview per family):
+  contractor_site_entry: 4 rows
+    contractor_site_entry[0,0,0] (id=0): -4 +1*x[1,0] +1*x[5,0] +1*x[3,0] +1*x[0,0] +1*x[4,0] +1*x[2,0] <= 0
+  crew_capacity: 12 rows
+    crew_capacity[0,0] (id=4): -1 +1*x[1,0] +1*x[5,0] <= 0
+  cumulative_parts_stock: 16 rows
+    cumulative_parts_stock[0,0] (id=16): -7 +1*x[1,0] +2*x[3,0] <= 0
+  delayed_acceptance_review: 6 rows
+    delayed_acceptance_review[0,1] (id=33): -8 +1*x[1,0] +2*x[3,0] +1*x[5,0] +2*x[2,0] +1*x[4,0] <= 0
+  line_capacity: 12 rows
+    line_capacity[0,0] (id=38): -1 +1*x[1,0] +1*x[5,0] <= 0
+  one_start_per_order: 6 rows
+    one_start_per_order[0] (id=50): -1 +1*x[0,1] +1*x[0,0] +1*x[0,3] +1*x[0,2] == 0
+  regional_outage: 4 rows
+    regional_outage[0,0] (id=56): -12 +2*x[1,0] +2*x[5,0] +1*x[3,0] +3*x[0,0] +2*x[4,0] +4*x[2,0] <= 0
+Previews show at most 6 terms per expression. solve() receives every term.
+Calling your solve() function in solvers/rust/src/solver.rs ...
+Classification: {"at_most_one":24,"elapsed_seconds":0.000131318,"exactly_one":6,"exactly_one_groups_disjoint":true,"exactly_one_variables":24,"families":{"assignment":6,"contractor_site_entry":4,"crew_capacity":12,"cumulative_parts_stock":16,"delayed_acceptance_review":5,"line_capacity":12,"regional_outage":4,"unknown":1},"fixed_zero":0,"generic":1,"job_start_variables":24,"metadata_rejections":1,"named_structure":59,"rejection_examples":[{"constraint_id":32,"name":"delayed_acceptance_review","reason":"empty row has no variable evidence"}],"rows":60,"structural_fallback":0,"unknown":1,"weighted_capacity":53}
+Lifted: {"bounds_candidates":24,"capacity_views":53,"choice_groups":6,"conflict_groups":24,"cumulative_checkpoints":16,"cumulative_resources":4,"effective_candidates":24,"empty_job_domains":0,"forbidden_starts":0,"forced_jobs":0,"jobs":6,"resource_slots":37,"skipped_groups":0,"unlifted_variables":0}
+DynamicConstruction: {"budget_completion_jobs":0,"candidates_filtered":4,"candidates_scored":20,"completion_candidates_scored":0,"completion_dead_ends":0,"context_discarded":false,"context_ready":true,"context_seconds":0.000065796,"context_work":1545,"dynamic_stop":"none","elapsed_seconds":0.000569166,"empty_live_domain_selections":0,"lookahead_candidates":20,"lookahead_entries":227,"lookahead_truncated_jobs":0,"policy":"dynamic_lifted","preparation_seconds":0.000053845,"preparation_work":734,"priority_refreshes":21,"search_seconds":0.000180849,"termination":"completed","validation_seconds":0.000388088,"work":4229}
+Construction: {"bounds_feasible":true,"candidates_scored":20,"complete":true,"conflict_groups_violated":0,"cumulative_resources_violated":0,"elapsed_seconds":0.00074945,"feasibility_tolerance":1e-6,"fixed_zero_candidates_excluded":0,"generic_choice_groups":0,"initially_feasible":true,"jobs_assigned":6,"jobs_total":6,"max_violation":0.0,"objective":235.0,"total_normalized_violation":0.0,"total_violation":0.0,"unassigned_jobs":[],"unlifted_variables":0,"violated_rows":0,"violation_families":{}}
+Repair: {"moves_applied":0,"termination":"already_feasible"}
+LocalSearch: {"accepted_single_moves":4,"accepted_two_job_moves":1,"candidate_moves_checked":111,"elapsed_seconds":0.001194058,"final_objective":165.0,"initial_objective":235.0,"input_source":"construction","message":null,"termination":"local_optimum"}
+Search: {"algorithm":"binary_lp_bnb_b0","best_bound":165.0,"bound_direction":"lower","bound_provenance":"optimal LP relaxations over the search frontier in bound_scope","bound_scope":"original_model","branches":0,"center_blocks":0,"custom_propagation":false,"deterministic":true,"elapsed_seconds":0.001501353,"feasibility_tolerance":1e-6,"feasible":true,"first_feasible_seconds":0.000147572,"incumbent_changes":null,"incumbent_updates":1,"integrality_tolerance":1e-7,"lp_seconds":0.001352777,"lp_solves":1,"max_depth":0,"message":null,"node_selection":"depth_first","nodes":1,"objective":165.0,"objective_absolute_tolerance":1e-6,"objective_relative_tolerance":1e-9,"peak_open_nodes":1,"pruned_bound":1,"pruned_infeasible":0,"pruned_radius":0,"radius_keep_fixings":0,"relative_gap":0.0,"residual_build_seconds":0.0,"residual_lp":null,"root_fixed_variables":0,"search_goal":"optimize","seed":23,"semantic_branches":0,"semantic_radius":null,"setup_seconds":0.00001102,"termination":"optimal_within_tolerances","unresolved_nodes":0,"validation_seconds":0.000136119,"warm_start_accepted":true}
+Result: {"feasible":true,"objective":165.0,"source":"semantic_local_search"}
+
+Result (evaluated by OMMX):
+  Feasible: true
+  Objective: 165.0
+  Violated constraints: 0
+  Saved Solution: bench_alpha11_small_01_t60_s23_result.ommx

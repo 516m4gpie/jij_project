@@ -1,0 +1,42 @@
+
+Model: medium_02.ommx
+Variables: 9800 (binary: 9800)
+Constraints: 5039 (equalities: 2087, inequalities: 2952)
+Variable examples (original IDs and bounds):
+  x[0,0]: id=0, bounds=[0, 1]
+  x[0,1]: id=1, bounds=[0, 1]
+  x[0,2]: id=2, bounds=[0, 1]
+  x[0,3]: id=3, bounds=[0, 1]
+  x[0,4]: id=4, bounds=[0, 1]
+Objective: minimize
+  Expression preview: 0 +44*x[2,8] +76*x[67,11] +54*x[40,11] +55*x[234,13] +43*x[279,6] +39*x[537,8] ... [8442 terms omitted]
+  Linear terms: 8448; constant: 0
+Constraint families (one equation preview per family):
+  completion_deadline: 646 rows
+    completion_deadline[5,6] (id=0): 0 +1*x[5,6] == 0
+  contractor_site_entry: 756 rows
+    contractor_site_entry[0,0,0] (id=646): -5 +1*x[33,0] +1*x[197,0] +1*x[604,0] +1*x[689,0] +1*x[458,0] +1*x[206,0] ... [7 terms omitted] <= 0
+  crew_capacity: 980 rows
+    crew_capacity[0,0] (id=1402): -1 +1*x[62,0] +1*x[119,0] +1*x[310,0] +1*x[42,0] +1*x[634,0] +1*x[51,0] ... [4 terms omitted] <= 0
+  cumulative_parts_stock: 56 rows
+    cumulative_parts_stock[0,0] (id=2382): -54 +3*x[111,0] +1*x[102,0] +3*x[675,0] +2*x[553,0] +3*x[569,0] +1*x[319,0] ... [157 terms omitted] <= 0
+  delayed_acceptance_review: 96 rows
+    delayed_acceptance_review[0,1] (id=2439): -18 +1*x[351,0] +2*x[52,0] +1*x[303,0] +2*x[342,0] +2*x[68,0] +1*x[385,0] ... [76 terms omitted] <= 0
+  line_capacity: 980 rows
+    line_capacity[0,0] (id=2534): -1 +1*x[378,0] +1*x[561,0] +1*x[117,0] +1*x[683,0] +1*x[178,0] +1*x[227,0] ... [4 terms omitted] <= 0
+  one_start_per_order: 700 rows
+    one_start_per_order[0] (id=3514): -1 +1*x[0,5] +1*x[0,4] +1*x[0,7] +1*x[0,6] +1*x[0,1] +1*x[0,0] ... [8 terms omitted] == 0
+  regional_outage: 84 rows
+    regional_outage[0,0] (id=4214): -30 +2*x[351,0] +1*x[553,0] +1*x[52,0] +1*x[297,0] +1*x[385,0] +4*x[28,0] ... [114 terms omitted] <= 0
+  release_date: 408 rows
+    release_date[7,0] (id=4298): 0 +1*x[7,0] == 0
+  start_blackout: 333 rows
+    start_blackout[3,8] (id=4706): 0 +1*x[3,8] == 0
+Previews show at most 6 terms per expression. solve() receives every term.
+Calling your solve() function in solvers/rust/src/solver.rs ...
+Classification: {"at_most_one":1960,"elapsed_seconds":0.032805974,"exactly_one":700,"exactly_one_groups_disjoint":true,"exactly_one_variables":9800,"families":{"assignment":700,"completion_deadline":646,"contractor_site_entry":756,"crew_capacity":980,"cumulative_parts_stock":56,"delayed_acceptance_review":90,"line_capacity":980,"regional_outage":84,"release_date":408,"start_blackout":333,"unknown":6},"fixed_zero":1387,"generic":6,"job_start_variables":9800,"metadata_rejections":6,"named_structure":5033,"rejection_examples":[{"constraint_id":2438,"name":"delayed_acceptance_review","reason":"empty row has no variable evidence"},{"constraint_id":2454,"name":"delayed_acceptance_review","reason":"empty row has no variable evidence"},{"constraint_id":2470,"name":"delayed_acceptance_review","reason":"empty row has no variable evidence"}],"rows":5039,"structural_fallback":0,"unknown":6,"weighted_capacity":2946}
+Lifted: {"bounds_candidates":9800,"capacity_views":2946,"choice_groups":700,"conflict_groups":1960,"cumulative_checkpoints":56,"cumulative_resources":4,"effective_candidates":8448,"empty_job_domains":0,"forbidden_starts":1352,"forced_jobs":3,"jobs":700,"resource_slots":2890,"skipped_groups":0,"unlifted_variables":0}
+DynamicConstruction: {"budget_completion_jobs":0,"candidates_filtered":4722,"candidates_scored":3768,"completion_candidates_scored":0,"completion_dead_ends":0,"context_discarded":false,"context_ready":true,"context_seconds":0.019020256,"context_work":1223089,"dynamic_stop":"none","elapsed_seconds":0.12319024,"empty_live_domain_selections":3,"lookahead_candidates":3734,"lookahead_entries":226126,"lookahead_truncated_jobs":0,"policy":"dynamic_lifted","preparation_seconds":0.006888613,"preparation_work":327815,"priority_refreshes":91644,"search_seconds":0.096167273,"termination":"completed","validation_seconds":0.027022574,"work":11361140}
+Construction: {"bounds_feasible":true,"candidates_scored":3768,"complete":true,"conflict_groups_violated":0,"cumulative_resources_violated":1,"elapsed_seconds":0.123293456,"feasibility_tolerance":1e-6,"fixed_zero_candidates_excluded":1352,"generic_choice_groups":0,"initially_feasible":false,"jobs_assigned":700,"jobs_total":700,"max_violation":2.0,"objective":34988.0,"total_normalized_violation":0.08980582524271845,"total_violation":3.0,"unassigned_jobs":[],"unlifted_variables":0,"violated_rows":2,"violation_families":{"cumulative_parts_stock":1,"regional_outage":1}}
+Repair: {"elapsed_seconds":0.030450561,"final_bounds_feasible":true,"final_feasible":true,"final_objective":34933.0,"final_semantic_violations":0,"final_total_normalized_violation":0.0,"final_violated_rows":0,"initial_objective":34988.0,"initial_total_normalized_violation":0.08980582524271845,"initial_violated_rows":2,"moves_applied":2,"termination":"repaired"}
+LocalSearch: {"accepted_single_moves":100,"accepted_two_job_moves":0,"candidate_moves_checked":774800,"elapsed_seconds":2.886964153,"final_objective":32524.0,"initial_objective":34933.0,"input_source":"semantic_repair","message":null,"termination":"move_limit"}

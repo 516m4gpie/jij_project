@@ -1,0 +1,59 @@
+{
+  "end_to_end_seconds": 0.00358891,
+  "feasible": false,
+  "input_artifact": "small_01.ommx",
+  "input_sha256": "77726ef94c701b96c3acb6584bf68385614bee0d8732b611a7f0ab0b3c5456c8",
+  "objective": 0.0,
+  "ommx_sdk": "rust 2.6.1",
+  "process_peak_rss_mib": 6.21875,
+  "result_artifact": "small_rust.ommx",
+  "search_seconds": 3.134e-6,
+  "seed": 42,
+  "solver": "maintenance-template/rust",
+  "state_file": "small_rust.state.pb",
+  "status": "no_feasible_solution",
+  "time_limit_seconds": 10.0,
+  "violated_constraints": 6,
+  "violation_examples": [
+    {
+      "id": 50,
+      "name": "one_start_per_order",
+      "subscripts": [
+        0
+      ],
+      "value": -1.0
+    },
+    {
+      "id": 51,
+      "name": "one_start_per_order",
+      "subscripts": [
+        1
+      ],
+      "value": -1.0
+    },
+    {
+      "id": 52,
+      "name": "one_start_per_order",
+      "subscripts": [
+        2
+      ],
+      "value": -1.0
+    },
+    {
+      "id": 53,
+      "name": "one_start_per_order",
+      "subscripts": [
+        3
+      ],
+      "value": -1.0
+    },
+    {
+      "id": 54,
+      "name": "one_start_per_order",
+      "subscripts": [
+        4
+      ],
+      "value": -1.0
+    }
+  ]
+}
